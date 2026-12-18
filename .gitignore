@@ -1,0 +1,15 @@
+# makepkg / downloaded upstream sources
+/src/
+/pkg/
+/cosmic-comp/
+/sunshine/
+*.pkg.tar.*
+*.tar.*
+*.log
+*.sig
+*.key
+*.pem
+.env
+__pycache__/
+*.pyc
+/integration/user/.local/bin/cosmic-stream-workspace

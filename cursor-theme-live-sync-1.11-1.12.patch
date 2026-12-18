@@ -1,0 +1,268 @@
+diff --git a/src/backend/render/cursor.rs b/src/backend/render/cursor.rs
+index 3a43dea7..645ebc1d 100644
+--- a/src/backend/render/cursor.rs
++++ b/src/backend/render/cursor.rs
+@@ -58,6 +58,8 @@ static FALLBACK_CURSOR_DATA: &[u8] = include_bytes!("../../../resources/cursor.r
+ 
+ #[path = "xwayland_cursor.rs"]
+ mod xwayland_cursor;
++#[path = "cursor_settings.rs"]
++pub(crate) mod cursor_settings;
+ 
+ /// A single frame of a scalable SVG cursor: the parsed SVG plus its metadata.
+ #[derive(Debug, Clone)]
+@@ -137,12 +139,31 @@ impl Cursor {
+     /// requested nominal size `size` (in px).
+     fn render_frame(&self, size: u32, idx: usize) -> Image {
+         match &self.kind {
+-            CursorKind::Xcursor(images) => images[idx].clone(),
++            CursorKind::Xcursor(images) => resize_xcursor_frame(&images[idx], size),
+             CursorKind::Svg(frames) => rasterize_svg_frame(&frames[idx], size),
+         }
+     }
+ }
+ 
++// Xcursor files may omit the requested nominal size. Normalize the raster,
++// including its transparent padding and hotspot, rather than truncating the
++// nominal/logical ratio to an integer in the renderer.
++fn resize_xcursor_frame(frame: &Image, size: u32) -> Image {
++    if frame.size == size || frame.size == 0 || size == 0 { return frame.clone(); }
++    let factor = size as f32 / frame.size as f32;
++    let width = (frame.width as f32 * factor).round().max(1.0) as u32;
++    let height = (frame.height as f32 * factor).round().max(1.0) as u32;
++    if width > 4096 || height > 4096 { return frame.clone(); }
++    let Some(src) = tiny_skia::PixmapRef::from_bytes(&frame.pixels_rgba, frame.width, frame.height) else { return frame.clone(); };
++    let Some(mut dst) = tiny_skia::Pixmap::new(width, height) else { return frame.clone(); };
++    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
++    dst.draw_pixmap(0, 0, src, &paint, tiny_skia::Transform::from_scale(factor, factor), None);
++    Image { size, width, height,
++        xhot: ((frame.xhot as f32 * factor).round() as u32).min(width - 1),
++        yhot: ((frame.yhot as f32 * factor).round() as u32).min(height - 1),
++        delay: frame.delay, pixels_rgba: dst.take(), pixels_argb: Vec::new() }
++}
++
+ /// Rasterize a scalable cursor frame at nominal pixel size `size`. Per the KDE
+ /// SVG cursor format, the SVG canvas and hotspot are scaled by
+ /// `size / nominal_size`. The returned [`Image`] uses the same premultiplied
+@@ -576,6 +597,11 @@ impl CursorStateInner {
+     /// Reload theme and size (see [`load_cursor_env`]), dropping every cached image.
+     pub fn reload_theme(&mut self, size: Option<u32>) {
+         let (theme, size) = load_cursor_theme(size);
++        self.replace_theme(theme, size);
++    }
++
++    fn replace_theme(&mut self, theme: CursorTheme, size: u32) {
++        self.xwayland_normalizer = xwayland_cursor::Normalizer::default();
+         self.cursor_theme = theme;
+         self.cursor_size = size;
+         self.cursors.clear();
+@@ -735,20 +761,10 @@ pub fn reload_cursors(state: &mut crate::state::State) {
+     }
+ }
+ 
+-/// The cursor theme name and size: `size` if configured, else `$XCURSOR_*`, else defaults.
++/// Prefer a configured COSMIC size; otherwise use shared GTK settings (environment fallback).
+ pub fn load_cursor_env(size: Option<u32>) -> (String, u32) {
+-    let name = std::env::var("XCURSOR_THEME")
+-        .ok()
+-        .unwrap_or_else(|| "default".into());
+-    let size = size
+-        .filter(|s| *s > 0)
+-        .or_else(|| {
+-            std::env::var("XCURSOR_SIZE")
+-                .ok()
+-                .and_then(|s| s.parse().ok())
+-        })
+-        .unwrap_or(24);
+-    (name, size)
++    let (name, shared_size) = cursor_settings::current();
++    (name, size.filter(|s| *s > 0).unwrap_or(shared_size))
+ }
+ 
+ pub fn load_cursor_theme(size: Option<u32>) -> (CursorTheme, u32) {
+@@ -1089,6 +1105,14 @@ fn hide_cursor(state: &mut State, seat: &Seat<State>, reason: HideReason) {
+ mod test {
+     use super::{HideReason, PointerEventKind};
+ 
++    #[test]
++    fn explicit_cosmic_size_overrides_shared_size_without_changing_theme() {
++        let shared = super::cursor_settings::current();
++        assert_eq!(super::load_cursor_env(None), shared);
++        assert_eq!(super::load_cursor_env(Some(0)), shared);
++        assert_eq!(super::load_cursor_env(Some(42)), (shared.0, 42));
++    }
++
+     #[test]
+     fn touch_hidden_cursor_waits_for_movement() {
+         assert!(HideReason::Touch.revealed_by(PointerEventKind::Motion));
+diff --git a/src/backend/render/cursor_settings.rs b/src/backend/render/cursor_settings.rs
+new file mode 100644
+index 00000000..d0de8904
+--- /dev/null
++++ b/src/backend/render/cursor_settings.rs
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Shared logical cursor settings. The existing configuration GUI writes GTK3
++//! settings atomically. Poll outside rendering, accepting complete valid pairs;
++//! missing/partial files never reset a live session to environment defaults.
++use std::{io::Read, sync::{LazyLock, Mutex}, time::Duration};
++use crate::{state::State, backend::render::cursor::reload_cursors};
++use smithay::reexports::calloop::{LoopHandle, timer::{Timer, TimeoutAction}};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Settings { pub theme: String, pub size: u32 }
++static ACTIVE: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(read().unwrap_or_else(|| Settings {
++    theme: std::env::var("XCURSOR_THEME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into()),
++    size: std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).filter(|n| (1..=256).contains(n)).unwrap_or(24),
++})));
++
++pub(super) fn current() -> (String, u32) {
++    let settings = ACTIVE.lock().unwrap();
++    (settings.theme.clone(), settings.size)
++}
++fn parse(text: &str) -> Option<Settings> {
++    let mut in_settings = false;
++    let (mut theme, mut size) = (None, None);
++    for line in text.lines().map(str::trim) {
++        if line.starts_with('[') { in_settings = line == "[Settings]"; continue; }
++        if !in_settings || line.starts_with('#') || line.starts_with(';') { continue; }
++        if let Some((key, value)) = line.split_once('=') {
++            match key.trim() {
++                "gtk-cursor-theme-name" => theme = Some(value.trim().to_owned()),
++                "gtk-cursor-theme-size" => size = value.trim().parse::<u32>().ok(),
++                _ => (),
++            }
++        }
++    }
++    let (theme, size) = (theme?, size?);
++    if theme.is_empty() || theme.len() > 255 || theme.chars().any(|c| c.is_control() || c == '/' || c == '\\') || !(1..=256).contains(&size) { return None; }
++    Some(Settings { theme, size })
++}
++fn read() -> Option<Settings> {
++    let path = xdg::BaseDirectories::new().get_config_home()?.join("gtk-3.0/settings.ini");
++    let mut text = String::new();
++    std::fs::File::open(path).ok()?.take(65537).read_to_string(&mut text).ok()?;
++    if text.len() > 65536 { return None; }
++    parse(&text)
++}
++pub(crate) fn watch(handle: &LoopHandle<'_, State>) {
++    let _ = current();
++    handle.insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, state| {
++        if let Some(next) = read() {
++            let changed = {
++                let mut active = ACTIVE.lock().unwrap();
++                if *active == next { false } else { *active = next.clone(); true }
++            };
++            if changed {
++                reload_cursors(state);
++            }
++        }
++        TimeoutAction::ToDuration(Duration::from_secs(1))
++    }).expect("Failed to watch shared cursor settings");
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn parses_theme_and_logical_size_without_color_special_cases() {
++        for name in ["Bibata-Modern-Classic", "Bibata-Modern-Ice", "Adwaita", "Theme With Spaces"] {
++            assert_eq!(parse(&format!("[Settings]\ngtk-cursor-theme-name={name}\ngtk-cursor-theme-size=24\n")), Some(Settings { theme:name.into(),size:24 }));
++        }
++    }
++    #[test]
++    fn rejects_partial_invalid_and_other_sections() {
++        for text in ["", "[Other]\ngtk-cursor-theme-name=A\ngtk-cursor-theme-size=24", "[Settings]\ngtk-cursor-theme-name=A", "[Settings]\ngtk-cursor-theme-name=A\ngtk-cursor-theme-size=0", "[Settings]\ngtk-cursor-theme-name=../A\ngtk-cursor-theme-size=24"] { assert!(parse(text).is_none()); }
++    }
++}
+diff --git a/src/backend/render/xwayland_cursor.rs b/src/backend/render/xwayland_cursor.rs
+index 824aff6b..45fcb130 100644
+--- a/src/backend/render/xwayland_cursor.rs
++++ b/src/backend/render/xwayland_cursor.rs
+@@ -452,4 +452,36 @@ mod tests {
+                 .any(|(shape, _)| *shape == CursorIcon::Default)
+         );
+     }
++    #[test]
++    #[ignore = "Uses installed cursor themes; run explicitly"]
++    fn cross_theme_reload_and_fractional_sizes() {
++        let mut state = super::super::CursorStateInner::default();
++        let mut colors = std::collections::HashSet::new();
++        for name in ["Bibata-Modern-Classic", "Bibata-Modern-Ice", "Bibata-Modern-Amber", "Adwaita", "Breeze_Light", "Catppuccin-Mocha-Mauve-Cursors"] {
++            let theme = CursorTheme::load(name);
++            assert!(super::super::load_icon(&theme, CursorIcon::Default).is_ok(), "{name}");
++            for logical in [24, 30, 32, 36, 48] {
++                state.current_cursor = Some(CursorIcon::Text);
++                state.xwayland_normalizer.requested_size = 99;
++                state.replace_theme(CursorTheme::load(name), logical);
++                assert_eq!(state.current_cursor, Some(CursorIcon::Text));
++                assert!(state.cursors.is_empty() && state.image_cache.is_empty());
++                assert_eq!(state.xwayland_normalizer.requested_size, 0);
++                assert!(state.xwayland_normalizer.frames.is_empty());
++                for integer in [1, 2, 3] {
++                    let image = state.get_named_cursor(CursorIcon::Default).get_image(integer, 0);
++                    assert_eq!(image.size, logical * integer, "{name} logical={logical}");
++                    assert!(image.xhot < image.width && image.yhot < image.height);
++                    if logical == 24 && integer == 1 { colors.insert(image.pixels_rgba.clone()); }
++                }
++            }
++            let frames = load_frames(&theme, 36);
++            if let Some((_, image)) = frames.iter().find(|(shape,_)| *shape == CursorIcon::Default) {
++                let hotspot = ((image.xhot as f64 / 1.5).round() as i32, (image.yhot as f64 / 1.5).round() as i32).into();
++                assert_eq!(identify(&frames, (image.width as i32,image.height as i32).into(), hotspot, 1.5, &image.pixels_rgba), Some(CursorIcon::Default), "{name}");
++            }
++        }
++        assert!(colors.len() >= 4, "Theme reload must not retain the old colors");
++    }
++
+ }
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 3d1dd5ab..341c50d8 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -194,6 +194,7 @@ pub enum ColorFilter {
+ 
+ impl Config {
+     pub fn load(loop_handle: &LoopHandle<'_, State>, kiosk_mode: bool) -> Config {
++        crate::backend::render::cursor::cursor_settings::watch(loop_handle);
+         let config = cosmic_config::Config::new("com.system76.CosmicComp", 1).unwrap();
+         let source = cosmic_config::calloop::ConfigWatchSource::new(&config).unwrap();
+         loop_handle
+diff --git a/src/xwayland.rs b/src/xwayland.rs
+index b977d999..96406e10 100644
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -660,7 +660,7 @@ impl Common {
+                 }
+             }
+         };
+-        let (_, cursor_size) = load_cursor_env(self.config.cosmic_conf.cursor_size);
++        let (cursor_theme, cursor_size) = load_cursor_env(self.config.cosmic_conf.cursor_size);
+ 
+         // compare with current scale
+         if let Some(xwayland) = self.xwayland_state.as_mut() {
+@@ -715,7 +715,7 @@ impl Common {
+             if xwayland
+                 .xrdb_thread
+                 .send((
+-                    cosmic::icon_theme::default(),
++                    cursor_theme.clone(),
+                     (new_scale * cursor_size as f64).round() as u32,
+                 ))
+                 .is_err()
+@@ -723,6 +723,16 @@ impl Common {
+                 warn!("xrdb thread died");
+             }
+ 
++            // Cursor settings also change without any output geometry/scale change.
++            if let Some(xwm) = xwayland.xwm.as_mut() {
++                if let Err(err) = xwm.set_xsettings([
++                    ("Gtk/CursorThemeName".into(), cursor_theme.into()),
++                    ("Gtk/CursorThemeSize".into(), ((new_scale * cursor_size as f64).round() as i32).into()),
++                ].into_iter()) {
++                    warn!(?err, "Failed to update cursor XSETTINGS");
++                }
++            }
++
+             // update cursor
+             xwayland.reload_cursor(new_scale, self.config.cosmic_conf.cursor_size);
+ 

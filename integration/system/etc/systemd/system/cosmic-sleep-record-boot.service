@@ -1,0 +1,13 @@
+[Unit]
+Description=Annotate incomplete durable COSMIC sleep records from prior boot
+After=local-fs.target
+ConditionPathIsDirectory=/var/lib/cosmic-sleep-record
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/cosmic-sleep-record boot
+TimeoutStartSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

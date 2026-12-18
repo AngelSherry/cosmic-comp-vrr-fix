@@ -1,0 +1,48 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -61,7 +61,7 @@
+             utils::with_renderer_surface_state,
+         },
+     },
+-    desktop::utils::OutputPresentationFeedback,
++    desktop::{layer_map_for_output, utils::OutputPresentationFeedback},
+     output::{Output, OutputNoMode},
+     reexports::{
+         calloop::{
+@@ -84,6 +84,7 @@
+         },
+         presentation::Refresh,
+         seat::WaylandFocus,
++        shell::wlr_layer::Layer,
+         shm::{shm_format_to_fourcc, with_buffer_contents},
+     },
+ };
+@@ -1533,7 +1534,8 @@
+         .get_fullscreen_surfaces()
+         .map(|f| f.surface.clone())
+         .collect();
+-    let nodes = if !fullscreens.is_empty() {
++    let has_fullscreen = !fullscreens.is_empty();
++    let mut nodes = if has_fullscreen {
+         fullscreens
+     } else {
+         workspace
+@@ -1544,6 +1546,18 @@
+     .into_iter()
+     .flat_map(|w| w.wl_surface().and_then(|s| source_node_for_surface(&s)))
+     .collect::<Vec<_>>();
++
++    // With no application DMA-BUFs to guide the choice, use the desktop
++    // background's source instead of importing it onto the connector GPU.
++    // Do not let panels/popups move rendering between GPUs as they appear,
++    // and preserve the fullscreen path even if its buffer has no DRM node.
++    if !has_fullscreen && nodes.is_empty() {
++        nodes.extend(
++            layer_map_for_output(output)
++                .layers_on(Layer::Background)
++                .filter_map(|layer| source_node_for_surface(layer.wl_surface())),
++        );
++    }
+ 
+     if nodes.contains(target_node) || nodes.is_empty() {
+         *target_node

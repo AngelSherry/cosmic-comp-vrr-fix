@@ -1,0 +1,19 @@
+--- a/src/wayland/handlers/image_copy_capture/render.rs
++++ b/src/wayland/handlers/image_copy_capture/render.rs
+@@ -434,9 +434,13 @@
+     let common = &mut state.common;
+ 
+     let renderer = match state.backend.offscreen_renderer(|kms| {
+-        let render_node = kms
+-            .target_node_for_output(&output)
+-            .or(*kms.primary_node.read().unwrap())?;
++        // Prefer the primary render GPU for this mixed workspace scene, then
++        // transfer the completed image to the capture buffer's GPU below.
++        // Selecting the connector GPU instead requires importing primary-GPU
++        // surfaces individually before composing the workspace on hybrid systems.
++        // Release the primary-node lock before looking up the output device.
++        let primary_node = *kms.primary_node.read().unwrap();
++        let render_node = primary_node.or_else(|| kms.target_node_for_output(&output))?;
+         let target_node = get_dmabuf(&buffer)
+             .ok()
+             .and_then(|dma| dma.node())

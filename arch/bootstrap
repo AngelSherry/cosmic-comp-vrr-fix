@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Runs inside a networkless private user namespace (outside the build root).
+set -euo pipefail
+cd /work
+printf 'root:x:0:0::/root:/bin/bash\n' > /etc/passwd
+printf 'root:x:0:\n' > /etc/group
+cp pacman.conf /etc/
+mkdir -p /work/{keys,home,hooks,downloads}
+pacman-key --gpgdir /work/keys --init
+pacman-key --gpgdir /work/keys --populate archlinux
+# The target is not a bootable OS. Avoid services, hardware and user-management
+# hooks. The builder explicitly generates the loader, CA and GLib caches.
+for archive in pool/*.pkg.tar.*; do
+    case "$archive" in *.sig) continue;; esac
+    bsdtar -tf "$archive" | sed -n 's|^usr/share/libalpm/hooks/\([a-zA-Z0-9._-]*\.hook\)$|\1|p'
+done > hooks.txt
+while read -r file; do
+    ln -sf /dev/null "/work/hooks/$file"
+done < hooks.txt
+mapfile -t names < names.txt
+pacman --config /work/pacman.conf --root /work/root --dbpath /work/root/var/lib/pacman \
+    --hookdir /work/hooks --gpgdir /work/keys --cachedir /work/downloads --cachedir /work/pool \
+    --noconfirm --noprogressbar --noscriptlet -S "${names[@]}"

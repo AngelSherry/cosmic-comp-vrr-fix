@@ -1,0 +1,19 @@
+[Unit]
+Description=Clean only Steam overlays stuck after a logged game shutdown
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+ConditionPathIsDirectory=%h/.steam/root
+
+[Service]
+ExecCondition=/usr/bin/python3 -I -B -c "from gi.repository import Gio, GLib"
+ExecStart=/usr/bin/python3 -I -B /usr/lib/cosmic-comp-vrr-fix/steam-overlay-idle-guard.py watch
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+Nice=10
+Environment=GIO_USE_VFS=local
+
+[Install]
+WantedBy=graphical-session.target

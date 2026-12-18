@@ -1,0 +1,451 @@
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -89,6 +89,7 @@
+ 
+ pub mod animations;
+ pub mod cursor;
++pub mod touch;
+ pub mod element;
+ pub mod shadow;
+ pub mod wayland;
+@@ -504,6 +505,14 @@
+         .unwrap_or_else(|| ((0., 0.).into(), 1.));
+ 
+     for seat in seats {
++        // Composited feedback, not a hardware cursor: included in KMS stream frames.
++        touch::draw(renderer, seat, output, &mut |elem| {
++            push(CosmicElement::Touch(RescaleRenderElement::from_element(
++                RescaleRenderElement::from_element(
++                    RelocateRenderElement::from_element(elem, (0, 0), Relocate::Relative),
++                    (0, 0).into(), 1.0),
++                focal_point.as_logical().to_physical(scale).to_i32_round(), zoom_scale)));
++        });
+         let pointer = match seat.get_pointer() {
+             Some(ptr) => ptr,
+             None => continue,
+--- a/src/backend/render/element.rs
++++ b/src/backend/render/element.rs
+@@ -44,6 +44,9 @@
+     Cursor(
+         RescaleRenderElement<RescaleRenderElement<RelocateRenderElement<CursorRenderElement<R>>>>,
+     ),
++    Touch(
++        RescaleRenderElement<RescaleRenderElement<RelocateRenderElement<CursorRenderElement<R>>>>,
++    ),
+     Dnd(SurfaceRenderElement<R>),
+     MoveGrab(RescaleRenderElement<CosmicMappedRenderElement<R>>),
+     Postprocess(
+@@ -64,7 +67,7 @@
+     fn id(&self) -> &Id {
+         match self {
+             CosmicElement::Workspace(elem) => elem.id(),
+-            CosmicElement::Cursor(elem) => elem.id(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.id(),
+             CosmicElement::Dnd(elem) => elem.id(),
+             CosmicElement::MoveGrab(elem) => elem.id(),
+             CosmicElement::Postprocess(elem) => elem.id(),
+@@ -78,7 +81,7 @@
+     fn current_commit(&self) -> CommitCounter {
+         match self {
+             CosmicElement::Workspace(elem) => elem.current_commit(),
+-            CosmicElement::Cursor(elem) => elem.current_commit(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.current_commit(),
+             CosmicElement::Dnd(elem) => elem.current_commit(),
+             CosmicElement::MoveGrab(elem) => elem.current_commit(),
+             CosmicElement::Postprocess(elem) => elem.current_commit(),
+@@ -92,7 +95,7 @@
+     fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.src(),
+-            CosmicElement::Cursor(elem) => elem.src(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.src(),
+             CosmicElement::Dnd(elem) => elem.src(),
+             CosmicElement::MoveGrab(elem) => elem.src(),
+             CosmicElement::Postprocess(elem) => elem.src(),
+@@ -106,7 +109,7 @@
+     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.geometry(scale),
+-            CosmicElement::Cursor(elem) => elem.geometry(scale),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.geometry(scale),
+             CosmicElement::Dnd(elem) => elem.geometry(scale),
+             CosmicElement::MoveGrab(elem) => elem.geometry(scale),
+             CosmicElement::Postprocess(elem) => elem.geometry(scale),
+@@ -120,7 +123,7 @@
+     fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.location(scale),
+-            CosmicElement::Cursor(elem) => elem.location(scale),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.location(scale),
+             CosmicElement::Dnd(elem) => elem.location(scale),
+             CosmicElement::MoveGrab(elem) => elem.location(scale),
+             CosmicElement::Postprocess(elem) => elem.location(scale),
+@@ -134,7 +137,7 @@
+     fn transform(&self) -> smithay::utils::Transform {
+         match self {
+             CosmicElement::Workspace(elem) => elem.transform(),
+-            CosmicElement::Cursor(elem) => elem.transform(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.transform(),
+             CosmicElement::Dnd(elem) => elem.transform(),
+             CosmicElement::MoveGrab(elem) => elem.transform(),
+             CosmicElement::Postprocess(elem) => elem.transform(),
+@@ -152,7 +155,7 @@
+     ) -> DamageSet<i32, Physical> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.damage_since(scale, commit),
+-            CosmicElement::Cursor(elem) => elem.damage_since(scale, commit),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.damage_since(scale, commit),
+             CosmicElement::Dnd(elem) => elem.damage_since(scale, commit),
+             CosmicElement::MoveGrab(elem) => elem.damage_since(scale, commit),
+             CosmicElement::Postprocess(elem) => elem.damage_since(scale, commit),
+@@ -166,7 +169,7 @@
+     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.opaque_regions(scale),
+-            CosmicElement::Cursor(elem) => elem.opaque_regions(scale),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.opaque_regions(scale),
+             CosmicElement::Dnd(elem) => elem.opaque_regions(scale),
+             CosmicElement::MoveGrab(elem) => elem.opaque_regions(scale),
+             CosmicElement::Postprocess(elem) => elem.opaque_regions(scale),
+@@ -180,7 +183,7 @@
+     fn alpha(&self) -> f32 {
+         match self {
+             CosmicElement::Workspace(elem) => elem.alpha(),
+-            CosmicElement::Cursor(elem) => elem.alpha(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.alpha(),
+             CosmicElement::Dnd(elem) => elem.alpha(),
+             CosmicElement::MoveGrab(elem) => elem.alpha(),
+             CosmicElement::Postprocess(elem) => elem.alpha(),
+@@ -194,7 +197,7 @@
+     fn kind(&self) -> Kind {
+         match self {
+             CosmicElement::Workspace(elem) => elem.kind(),
+-            CosmicElement::Cursor(elem) => elem.kind(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.kind(),
+             CosmicElement::Dnd(elem) => elem.kind(),
+             CosmicElement::MoveGrab(elem) => elem.kind(),
+             CosmicElement::Postprocess(elem) => elem.kind(),
+@@ -208,7 +211,7 @@
+     fn is_framebuffer_effect(&self) -> bool {
+         match self {
+             CosmicElement::Workspace(elem) => elem.is_framebuffer_effect(),
+-            CosmicElement::Cursor(elem) => elem.is_framebuffer_effect(),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.is_framebuffer_effect(),
+             CosmicElement::Dnd(elem) => elem.is_framebuffer_effect(),
+             CosmicElement::MoveGrab(elem) => elem.is_framebuffer_effect(),
+             CosmicElement::Postprocess(elem) => elem.is_framebuffer_effect(),
+@@ -239,7 +242,7 @@
+             CosmicElement::Workspace(elem) => {
+                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
+             }
+-            CosmicElement::Cursor(elem) => {
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => {
+                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
+             }
+             CosmicElement::Dnd(elem) => elem.draw(frame, src, dst, damage, opaque_regions, cache),
+@@ -283,7 +286,7 @@
+     fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.underlying_storage(renderer),
+-            CosmicElement::Cursor(elem) => elem.underlying_storage(renderer),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.underlying_storage(renderer),
+             CosmicElement::Dnd(elem) => elem.underlying_storage(renderer),
+             CosmicElement::MoveGrab(elem) => elem.underlying_storage(renderer),
+             CosmicElement::Postprocess(elem) => {
+@@ -309,7 +312,7 @@
+     ) -> Result<(), <R>::Error> {
+         match self {
+             CosmicElement::Workspace(elem) => elem.capture_framebuffer(frame, src, dst, cache),
+-            CosmicElement::Cursor(elem) => elem.capture_framebuffer(frame, src, dst, cache),
++            CosmicElement::Cursor(elem) | CosmicElement::Touch(elem) => elem.capture_framebuffer(frame, src, dst, cache),
+             CosmicElement::Dnd(elem) => elem.capture_framebuffer(frame, src, dst, cache),
+             CosmicElement::MoveGrab(elem) => elem.capture_framebuffer(frame, src, dst, cache),
+             CosmicElement::Postprocess(elem) => {
+--- /dev/null
++++ b/src/backend/render/touch.rs
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Visual feedback only; never synthesizes input or changes focus / pointer constraints.
++use crate::{
++    backend::render::{cursor::CursorRenderElement, element::AsGlowRenderer},
++    utils::prelude::*,
++};
++use smithay::{
++    backend::{
++        allocator::Fourcc,
++        input::TouchSlot,
++        renderer::element::{
++            Kind,
++            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
++        },
++    },
++    input::Seat,
++    output::Output,
++    reexports::calloop::timer::{TimeoutAction, Timer},
++    utils::{Logical, Point, Transform},
++};
++use std::{
++    collections::HashMap,
++    sync::Mutex,
++    time::{Duration, Instant},
++};
++
++const FADE: Duration = Duration::from_millis(360);
++const DIAMETER: i32 = 48;
++#[derive(Default)]
++struct Visuals {
++    contacts: HashMap<(String, TouchSlot), Contact>,
++    timer_running: bool,
++}
++struct Contact {
++    output: Output,
++    // Output-local logical coordinates, not desktop or X11 coordinates.
++    position: Point<f64, Logical>,
++    released: Option<Instant>,
++    buffer: MemoryRenderBuffer,
++}
++fn alpha(released: Option<Instant>, now: Instant) -> f32 {
++    released.map_or(1.0, |t| {
++        (1.0 - now.saturating_duration_since(t).as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0)
++    })
++}
++fn bitmap() -> Vec<u8> {
++    // Premultiplied ARGB8888 (little-endian BGRA): white ring with dark outlines.
++    // Dual contrast remains legible on both bright and dark content.
++    let mut pixels = vec![0; (DIAMETER * DIAMETER * 4) as usize];
++    for y in 0..DIAMETER {
++        for x in 0..DIAMETER {
++            let r = ((x as f64 + 0.5 - 24.0).powi(2) + (y as f64 + 0.5 - 24.0).powi(2)).sqrt();
++            let (v, a) = if (17.0..20.0).contains(&r) {
++                (235, 235)
++            } else if (15.0..22.0).contains(&r) {
++                (12, 200)
++            } else if r < 3.0 {
++                (220, 220)
++            } else {
++                (0, 0)
++            };
++            let i = ((y * DIAMETER + x) * 4) as usize;
++            pixels[i..i + 4].copy_from_slice(&[v, v, v, a]);
++        }
++    }
++    pixels
++}
++fn redraw(state: &mut State) {
++    let outputs: Vec<_> = state.common.shell.read().outputs().cloned().collect();
++    for output in outputs {
++        state.backend.schedule_render(&output);
++    }
++}
++pub fn contact(
++    state: &mut State,
++    seat: &Seat<State>,
++    device: String,
++    slot: TouchSlot,
++    output: &Output,
++    position: Point<f64, Logical>,
++    down: bool,
++) {
++    seat.user_data()
++        .insert_if_missing_threadsafe(|| Mutex::new(Visuals::default()));
++    let mut visuals = seat
++        .user_data()
++        .get::<Mutex<Visuals>>()
++        .unwrap()
++        .lock()
++        .unwrap();
++    let key = (device, slot);
++    let position = position - output.current_location().to_f64();
++    if down {
++        // Bound even malformed / abandoned streams; no unbounded allocation.
++        if visuals.contacts.len() >= 32 {
++            visuals.contacts.clear();
++        }
++        visuals.contacts.insert(
++            key,
++            Contact {
++                output: output.clone(),
++                position,
++                released: None,
++                buffer: MemoryRenderBuffer::from_slice(
++                    &bitmap(),
++                    Fourcc::Argb8888,
++                    (DIAMETER, DIAMETER),
++                    1,
++                    Transform::Normal,
++                    None,
++                ),
++            },
++        );
++    } else if let Some(contact) = visuals.contacts.get_mut(&key) {
++        if contact.released.is_none() {
++            contact.position = position;
++            contact.output = output.clone();
++        }
++    }
++    let arm = !visuals.timer_running && !visuals.contacts.is_empty();
++    visuals.timer_running |= arm;
++    drop(visuals);
++    if arm {
++        let timer_seat = seat.clone();
++        if let Err(err) = state.common.event_loop_handle.insert_source(
++            Timer::from_duration(Duration::from_millis(16)),
++            move |_, _, state| {
++                let outputs: Vec<_> = state.common.shell.read().outputs().cloned().collect();
++                let mut visuals = timer_seat
++                    .user_data()
++                    .get::<Mutex<Visuals>>()
++                    .unwrap()
++                    .lock()
++                    .unwrap();
++                let now = Instant::now();
++                let old_len = visuals.contacts.len();
++                let fading = visuals.contacts.values().any(|c| c.released.is_some());
++                visuals
++                    .contacts
++                    .retain(|_, c| outputs.contains(&c.output) && alpha(c.released, now) > 0.0);
++                let changed = fading || old_len != visuals.contacts.len();
++                let empty = visuals.contacts.is_empty();
++                if empty {
++                    visuals.timer_running = false;
++                }
++                drop(visuals);
++                if changed {
++                    redraw(state);
++                }
++                if empty {
++                    TimeoutAction::Drop
++                } else {
++                    TimeoutAction::ToDuration(Duration::from_millis(16))
++                }
++            },
++        ) {
++            tracing::warn!(?err, "Unable to arm touch feedback cleanup");
++            let mut v = seat
++                .user_data()
++                .get::<Mutex<Visuals>>()
++                .unwrap()
++                .lock()
++                .unwrap();
++            v.contacts.clear();
++            v.timer_running = false;
++        }
++    }
++    redraw(state);
++}
++pub fn release(state: &mut State, seat: &Seat<State>, device: String, slot: TouchSlot) {
++    if let Some(v) = seat.user_data().get::<Mutex<Visuals>>() {
++        if let Some(c) = v.lock().unwrap().contacts.get_mut(&(device, slot)) {
++            c.released = Some(Instant::now());
++        }
++    }
++    redraw(state);
++}
++/// Cancel/removal is immediate, not a fake completed tap.
++pub fn cancel(seat: &Seat<State>, device: &str) {
++    if let Some(v) = seat.user_data().get::<Mutex<Visuals>>() {
++        // Fade from zero at the next timer tick so previous damage is cleared too.
++        for ((id, _), c) in &mut v.lock().unwrap().contacts {
++            if id == device {
++                c.released = Some(Instant::now() - FADE);
++            }
++        }
++    }
++}
++pub fn draw<R>(
++    renderer: &mut R,
++    seat: &Seat<State>,
++    output: &Output,
++    push: &mut dyn FnMut(CursorRenderElement<R>),
++) where
++    R: AsGlowRenderer,
++    R::TextureId: Send + Clone + 'static,
++{
++    let Some(v) = seat.user_data().get::<Mutex<Visuals>>() else {
++        return;
++    };
++    let visuals = v.lock().unwrap();
++    let scale = output.current_scale().fractional_scale();
++    for c in visuals.contacts.values().filter(|c| &c.output == output) {
++        let opacity = alpha(c.released, Instant::now());
++        if opacity == 0.0 {
++            continue;
++        }
++        match MemoryRenderBufferRenderElement::from_buffer(
++            renderer,
++            (c.position - Point::from((24.0, 24.0))).to_physical(scale),
++            &c.buffer,
++            Some(opacity),
++            None,
++            None,
++            Kind::Unspecified,
++        ) {
++            Ok(elem) => push(CursorRenderElement::Static(elem)),
++            Err(err) => tracing::debug!(?err, "Touch feedback texture import failed"),
++        }
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn feedback_fade_is_bounded() {
++        let t = Instant::now();
++        assert_eq!(alpha(None, t + Duration::from_secs(60)), 1.0);
++        assert_eq!(alpha(Some(t), t), 1.0);
++        assert!((alpha(Some(t), t + FADE / 2) - 0.5).abs() < 0.001);
++        assert_eq!(alpha(Some(t), t + FADE), 0.0);
++        assert_eq!(alpha(Some(t), t + FADE * 10), 0.0);
++    }
++    #[test]
++    fn bitmap_is_premultiplied_and_has_transparent_border() {
++        let p = bitmap();
++        assert_eq!(p.len(), 48 * 48 * 4);
++        for c in p.chunks_exact(4) {
++            assert!(c[..3].iter().all(|v| *v <= c[3]));
++        }
++        assert!(p[..48 * 4].iter().all(|v| *v == 0));
++    }
++}
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -246,6 +246,7 @@
+                 for seat in &mut self.common.shell.read().seats.iter() {
+                     let devices = seat.devices();
+                     if devices.has_device(&device, &backend_id) {
++                        crate::backend::render::touch::cancel(seat, &device.id());
+                         devices.remove_device(&device, &backend_id);
+                         if device.has_capability(DeviceCapability::TabletTool) {
+                             seat.tablet_seat()
+@@ -1536,6 +1537,7 @@
+ 
+                     std::mem::drop(shell);
+                     notify_touch_activity(self, &seat);
++                    crate::backend::render::touch::contact(self, &seat, event.device().id(), event.slot(), &output, position.as_logical(), true);
+ 
+                     let serial = SERIAL_COUNTER.next_serial();
+                     let touch = seat.get_touch().unwrap();
+@@ -1588,6 +1590,7 @@
+ 
+                     std::mem::drop(shell);
+                     notify_touch_activity(self, &seat);
++                    crate::backend::render::touch::contact(self, &seat, event.device().id(), event.slot(), &output, position.as_logical(), false);
+ 
+                     let touch = seat.get_touch().unwrap();
+                     touch.motion(
+@@ -1616,6 +1619,7 @@
+                 if let Some(seat) = maybe_seat {
+                     self.common.idle_notifier_state.notify_activity(&seat);
+                     std::mem::drop(shell);
++                    crate::backend::render::touch::release(self, &seat, event.device().id(), event.slot());
+                     let serial = SERIAL_COUNTER.next_serial();
+                     let touch = seat.get_touch().unwrap();
+                     touch.up(
+@@ -1639,6 +1643,7 @@
+                 if let Some(seat) = maybe_seat {
+                     self.common.idle_notifier_state.notify_activity(&seat);
+                     let touch = seat.get_touch().unwrap();
++                    crate::backend::render::touch::cancel(&seat, &event.device().id());
+                     touch.cancel(self);
+                 }
+             }

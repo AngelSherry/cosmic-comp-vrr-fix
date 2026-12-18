@@ -1,0 +1,55 @@
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -511,6 +511,31 @@
+     ) -> Result<(), anyhow::Error> {
+         let all_outputs = self.all_outputs();
+ 
++        // Output positions in the persisted configuration describe the complete
++        // connector layout, including disabled outputs. Wayland/XWayland must not
++        // inherit an empty prefix from those disabled connectors: XWayland confines
++        // pointer warps to the active screen dimensions while RandR otherwise places
++        // the active output after that empty area. Keep the saved layout unchanged,
++        // but translate enabled outputs so their active bounding box starts at (0, 0).
++        // When a connector is enabled again, it participates in this calculation and
++        // the original relative layout is restored automatically.
++        let enabled_origin = all_outputs
++            .iter()
++            .filter_map(|output| {
++                let config = output
++                    .user_data()
++                    .get::<RefCell<OutputConfig>>()
++                    .unwrap()
++                    .borrow();
++                (config.enabled == OutputState::Enabled).then_some(config.position)
++            })
++            .fold(None, |origin: Option<(u32, u32)>, position| {
++                Some(origin.map_or(position, |origin| {
++                    (origin.0.min(position.0), origin.1.min(position.1))
++                }))
++            })
++            .unwrap_or((0, 0));
++
+         // update outputs, so that `OutputModeSource`s are correct
+         for output in &all_outputs {
+             // apply to Output
+@@ -530,9 +555,18 @@
+                 Some(final_config.transform()).filter(|x| *x != output.current_transform());
+             let scale = Some(final_config.0.scale)
+                 .filter(|x| *x != output.current_scale().fractional_scale());
++            let configured_position = final_config.0.position;
++            let runtime_position = if final_config.0.enabled == OutputState::Enabled {
++                (
++                    configured_position.0.saturating_sub(enabled_origin.0),
++                    configured_position.1.saturating_sub(enabled_origin.1),
++                )
++            } else {
++                configured_position
++            };
+             let location = Some(Point::from((
+-                final_config.0.position.0 as i32,
+-                final_config.0.position.1 as i32,
++                runtime_position.0 as i32,
++                runtime_position.1 as i32,
+             )))
+             .filter(|x| *x != output.current_location());
+             output.change_current_state(mode, transform, scale.map(Scale::Fractional), location);

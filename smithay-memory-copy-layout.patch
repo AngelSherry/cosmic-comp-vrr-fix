@@ -1,0 +1,95 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -79,6 +79,7 @@
+ 
+ #[cfg(all(feature = "backend_gbm", feature = "backend_egl", feature = "renderer_gl"))]
+ pub mod gbm;
++mod memory_layout;
+ 
+ /// Tracks available gpus from a given [`GraphicsApi`]
+ #[derive(Debug)]
+@@ -2768,9 +2769,19 @@
+                     texture.size(),
+                     damage,
+                 );
++                // Early-import mappings contain just this damage rectangle,
++                // not rows at the full texture stride/origin expected by
++                // ImportMem::update_memory. Passing the packed slice directly
++                // reads unrelated/out-of-bounds rows and produces striping.
++                let data = memory_layout::full_texture_layout(
++                    data,
++                    (texture_rect.size.w, texture_rect.size.h),
++                    (damage.loc.x, damage.loc.y, damage.size.w, damage.size.h),
++                    get_bpp(format).ok_or(Error::ImportFailed)? / 8,
++                ).ok_or(Error::ImportFailed)?;
+                 target
+                     .renderer_mut()
+-                    .update_memory(texture, data, damage)
++                    .update_memory(texture, &data, damage)
+                     .map_err(Error::Target)?;
+             } else {
+                 trace!("Importing mapping as full buffer {:?}", mapping.size());
+--- /dev/null
++++ b/src/backend/renderer/multigpu/memory_layout.rs
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: MIT
++//! ImportMem::update_memory expects full-texture layout, while readbacks of
++//! damage rectangles are densely packed. Preserve source row pitch and origin.
++use std::borrow::Cow;
++
++pub(super) fn full_texture_layout<'a>(
++    packed: &'a [u8],
++    size: (i32, i32),
++    region: (i32, i32, i32, i32),
++    bytes_per_pixel: usize,
++) -> Option<Cow<'a, [u8]>> {
++    let (width, height) = (usize::try_from(size.0).ok()?, usize::try_from(size.1).ok()?);
++    let (x, y, w, h) = (
++        usize::try_from(region.0).ok()?, usize::try_from(region.1).ok()?,
++        usize::try_from(region.2).ok()?, usize::try_from(region.3).ok()?,
++    );
++    if bytes_per_pixel == 0 || x.checked_add(w)? > width || y.checked_add(h)? > height {
++        return None;
++    }
++    let stride = width.checked_mul(bytes_per_pixel)?;
++    let row = w.checked_mul(bytes_per_pixel)?;
++    let required = row.checked_mul(h)?;
++    let total = stride.checked_mul(height)?;
++    if packed.len() < required { return None; }
++    if x == 0 && y == 0 && w == width && h == height {
++        return Some(Cow::Borrowed(&packed[..total]));
++    }
++    // Only the requested region is uploaded; other bytes are ignored by the
++    // ImportMem contract. Full-frame transfers retain the allocation-free path.
++    let mut full = Vec::new();
++    full.try_reserve_exact(total).ok()?;
++    full.resize(total, 0);
++    for dy in 0..h {
++        let src = dy * row;
++        let dst = (y + dy) * stride + x * bytes_per_pixel;
++        full[dst..dst + row].copy_from_slice(&packed[src..src + row]);
++    }
++    Some(Cow::Owned(full))
++}
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -1124,9 +1124,16 @@
+         let (read_format, type_) = gl_read_for_internal(texture.0.format.expect("We check that before"))
+             .ok_or(GlesError::UnknownPixelFormat)?;
+ 
+-        if data.len()
+-            < (region.size.w * region.size.h) as usize
+-                * (gl_bpp(read_format, type_).ok_or(GlesError::UnknownPixelFormat)? / 8)
++        // update_memory reads the region from a full-texture memory layout.
++        // Checking only region.w * region.h permits UNPACK_ROW_LENGTH and
++        // UNPACK_SKIP_* below to read beyond a densely packed partial slice.
++        let required = (texture.0.size.w as usize)
++            .checked_mul(texture.0.size.h as usize)
++            .and_then(|pixels| pixels.checked_mul(gl_bpp(read_format, type_)? / 8))
++            .ok_or(GlesError::UnexpectedSize)?;
++        if region.size.w < 0 || region.size.h < 0
++            || !Rectangle::from_size(texture.0.size).contains_rect(region)
++            || data.len() < required
+         {
+             return Err(GlesError::UnexpectedSize);
+         }

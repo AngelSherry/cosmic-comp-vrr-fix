@@ -1,0 +1,126 @@
+--- a/src/backend/render/element.rs
++++ b/src/backend/render/element.rs
+@@ -247,7 +247,7 @@
+                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
+             }
+             CosmicElement::Postprocess(elem) => {
+-                let glow_frame = R::glow_frame_mut(frame);
++                let glow_frame = R::glow_frame_for_drawing(frame, dst, damage);
+                 RenderElement::<GlowRenderer>::draw(
+                     elem,
+                     glow_frame,
+@@ -265,7 +265,7 @@
+             }
+             #[cfg(feature = "debug")]
+             CosmicElement::Egui(elem) => {
+-                let glow_frame = R::glow_frame_mut(frame);
++                let glow_frame = R::glow_frame_for_drawing(frame, dst, damage);
+                 RenderElement::<GlowRenderer>::draw(
+                     elem,
+                     glow_frame,
+@@ -403,6 +403,13 @@
+     fn glow_frame_mut<'a, 'frame, 'buffer>(
+         frame: &'a mut Self::Frame<'frame, 'buffer>,
+     ) -> &'a mut GlowFrame<'frame, 'buffer>;
++    fn glow_frame_for_drawing<'a, 'frame, 'buffer>(
++        frame: &'a mut Self::Frame<'frame, 'buffer>,
++        _dst: Rectangle<i32, Physical>,
++        _damage: &[Rectangle<i32, Physical>],
++    ) -> &'a mut GlowFrame<'frame, 'buffer> {
++        Self::glow_frame_mut(frame)
++    }
+     fn tex_from_gl(context: &ContextId<GlesTexture>, texture: GlesTexture) -> Self::TextureId;
+     fn tex_to_gl(
+         context: &ContextId<GlesTexture>,
+@@ -459,6 +466,20 @@
+     ) -> &'b mut GlowFrame<'frame, 'buffer> {
+         frame.as_mut()
+     }
++    fn glow_frame_for_drawing<'a, 'frame, 'buffer>(
++        frame: &'a mut Self::Frame<'frame, 'buffer>,
++        dst: Rectangle<i32, Physical>,
++        damage: &[Rectangle<i32, Physical>],
++    ) -> &'a mut GlowFrame<'frame, 'buffer> {
++        // Native shader draws bypass MultiFrame's normal damage bookkeeping.
++        // Transfer exactly these pixels, not the entire shared scratch buffer:
++        // pixels outside scene damage may belong to an earlier destination.
++        frame.add_damage(damage.iter().copied().map(|mut rect| {
++            rect.loc += dst.loc;
++            rect
++        }));
++        frame.as_mut()
++    }
+     fn tex_from_gl(context: &ContextId<GlesTexture>, texture: GlesTexture) -> Self::TextureId {
+         MultiTexture::from_native_texture::<GbmGlowBackend<DrmDeviceFd>>(context, texture).unwrap()
+     }
+--- a/src/shell/element/mod.rs
++++ b/src/shell/element/mod.rs
+@@ -1384,7 +1384,7 @@
+             }
+             CosmicMappedRenderElement::TiledOverlay(elem) => RenderElement::<GlowRenderer>::draw(
+                 elem,
+-                R::glow_frame_mut(frame),
++                R::glow_frame_for_drawing(frame, dst, damage),
+                 src,
+                 dst,
+                 damage,
+@@ -1406,7 +1406,7 @@
+             }
+             CosmicMappedRenderElement::FocusIndicator(elem) => RenderElement::<GlowRenderer>::draw(
+                 elem,
+-                R::glow_frame_mut(frame),
++                R::glow_frame_for_drawing(frame, dst, damage),
+                 src,
+                 dst,
+                 damage,
+@@ -1416,7 +1416,7 @@
+             .map_err(R::from_gles_error),
+             CosmicMappedRenderElement::Overlay(elem) => RenderElement::<GlowRenderer>::draw(
+                 elem,
+-                R::glow_frame_mut(frame),
++                R::glow_frame_for_drawing(frame, dst, damage),
+                 src,
+                 dst,
+                 damage,
+@@ -1429,7 +1429,7 @@
+             }
+             #[cfg(feature = "debug")]
+             CosmicMappedRenderElement::Egui(elem) => {
+-                let glow_frame = R::glow_frame_mut(frame);
++                let glow_frame = R::glow_frame_for_drawing(frame, dst, damage);
+                 RenderElement::<GlowRenderer>::draw(
+                     elem,
+                     glow_frame,
+--- a/src/shell/element/window.rs
++++ b/src/shell/element/window.rs
+@@ -1567,7 +1567,7 @@
+             CosmicWindowRenderElement::Shadow(elem) | CosmicWindowRenderElement::Border(elem) => {
+                 RenderElement::<GlowRenderer>::draw(
+                     elem,
+-                    R::glow_frame_mut(frame),
++                    R::glow_frame_for_drawing(frame, dst, damage),
+                     src,
+                     dst,
+                     damage,
+--- a/src/shell/element/stack.rs
++++ b/src/shell/element/stack.rs
+@@ -2254,7 +2254,7 @@
+             CosmicStackRenderElement::Shadow(elem) | CosmicStackRenderElement::Border(elem) => {
+                 RenderElement::<GlowRenderer>::draw(
+                     elem,
+-                    R::glow_frame_mut(frame),
++                    R::glow_frame_for_drawing(frame, dst, damage),
+                     src,
+                     dst,
+                     damage,
+--- a/src/shell/workspace.rs
++++ b/src/shell/workspace.rs
+@@ -2157,7 +2157,7 @@
+             }
+             WorkspaceRenderElement::Backdrop(elem) => RenderElement::<GlowRenderer>::draw(
+                 elem,
+-                R::glow_frame_mut(frame),
++                R::glow_frame_for_drawing(frame, dst, damage),
+                 src,
+                 dst,
+                 damage,

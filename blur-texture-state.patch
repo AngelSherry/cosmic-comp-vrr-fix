@@ -1,0 +1,96 @@
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -599,7 +599,15 @@
+                 tex_size.to_logical(1, Transform::Normal).to_physical(1),
+             )],
+         )?;
++        // Texture parameters belong to a texture object, not the frame.
++        // A preceding import/draw may have left any texture (or zero) bound.
++        let mut old_wrap = [0; 2];
+         frame.with_context(|gl| unsafe {
++            let mut binding = 0;
++            gl.GetIntegerv(ffi::TEXTURE_BINDING_2D, &mut binding);
++            gl.BindTexture(ffi::TEXTURE_2D, src_tex.tex_id());
++            gl.GetTexParameteriv(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, &mut old_wrap[0]);
++            gl.GetTexParameteriv(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, &mut old_wrap[1]);
+             gl.TexParameteri(
+                 ffi::TEXTURE_2D,
+                 ffi::TEXTURE_WRAP_S,
+@@ -610,8 +618,9 @@
+                 ffi::TEXTURE_WRAP_T,
+                 ffi::CLAMP_TO_EDGE as i32,
+             );
++            gl.BindTexture(ffi::TEXTURE_2D, binding as u32);
+         })?;
+-        frame.render_texture_from_to(
++        let draw_result = frame.render_texture_from_to(
+             src_tex,
+             Rectangle::from_size(adjusted_tex_size.to_f64()),
+             Rectangle::from_size(target_tex_size),
+@@ -624,11 +633,16 @@
+                 Uniform::new("half_pixel", half_pixel),
+                 Uniform::new("offset", (offset / (1 << i) as f64) as f32),
+             ],
+-        )?;
++        );
+         frame.with_context(|gl| unsafe {
+-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
+-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
++            let mut binding = 0;
++            gl.GetIntegerv(ffi::TEXTURE_BINDING_2D, &mut binding);
++            gl.BindTexture(ffi::TEXTURE_2D, src_tex.tex_id());
++            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, old_wrap[0]);
++            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, old_wrap[1]);
++            gl.BindTexture(ffi::TEXTURE_2D, binding as u32);
+         })?;
++        draw_result?;
+         let sync = frame.finish()?;
+         std::mem::drop(fb);
+         renderer.wait(&sync)?;
+@@ -662,7 +676,15 @@
+                 tex_size.to_logical(1, Transform::Normal).to_physical(1),
+             )],
+         )?;
++        // Texture parameters belong to a texture object, not the frame.
++        // A preceding import/draw may have left any texture (or zero) bound.
++        let mut old_wrap = [0; 2];
+         frame.with_context(|gl| unsafe {
++            let mut binding = 0;
++            gl.GetIntegerv(ffi::TEXTURE_BINDING_2D, &mut binding);
++            gl.BindTexture(ffi::TEXTURE_2D, src_tex.tex_id());
++            gl.GetTexParameteriv(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, &mut old_wrap[0]);
++            gl.GetTexParameteriv(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, &mut old_wrap[1]);
+             gl.TexParameteri(
+                 ffi::TEXTURE_2D,
+                 ffi::TEXTURE_WRAP_S,
+@@ -673,8 +695,9 @@
+                 ffi::TEXTURE_WRAP_T,
+                 ffi::CLAMP_TO_EDGE as i32,
+             );
++            gl.BindTexture(ffi::TEXTURE_2D, binding as u32);
+         })?;
+-        frame.render_texture_from_to(
++        let draw_result = frame.render_texture_from_to(
+             src_tex,
+             Rectangle::from_size(adjusted_tex_size.to_f64()),
+             Rectangle::from_size(target_tex_size),
+@@ -687,11 +710,16 @@
+                 Uniform::new("half_pixel", half_pixel),
+                 Uniform::new("offset", (offset / (1 << (passes - i)) as f64) as f32),
+             ],
+-        )?;
++        );
+         frame.with_context(|gl| unsafe {
+-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
+-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
++            let mut binding = 0;
++            gl.GetIntegerv(ffi::TEXTURE_BINDING_2D, &mut binding);
++            gl.BindTexture(ffi::TEXTURE_2D, src_tex.tex_id());
++            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, old_wrap[0]);
++            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, old_wrap[1]);
++            gl.BindTexture(ffi::TEXTURE_2D, binding as u32);
+         })?;
++        draw_result?;
+         let sync = frame.finish()?;
+         std::mem::drop(fb);
+         renderer.wait(&sync)?;

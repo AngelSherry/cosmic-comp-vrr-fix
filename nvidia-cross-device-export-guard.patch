@@ -1,0 +1,49 @@
+--- a/src/backend/kms/render/gles.rs
++++ b/src/backend/kms/render/gles.rs
+@@ -134,6 +134,14 @@
+                     .as_ref()
+                     .get_driver()
+                     .is_ok_and(|drv| drv.name().contains("i915"));
++                // Some NVIDIA GBM allocations import successfully on AMD but fail
++                // when sampled (AMDGPU CS -ENOMEM, Mesa abort). Use Smithay's
++                // existing CPU copy fallback rather than trusting import success.
++                // Same-device rendering and non-NVIDIA exports are unchanged.
++                let nvidia_export_quirk = allocator
++                    .as_ref()
++                    .get_driver()
++                    .is_ok_and(|drv| nvidia_cross_device_export_quirk(drv.name().as_encoded_bytes()));
+                 let intel_export_quirk = is_intel
+                     && BorrowMut::<GlesRenderer>::borrow_mut(&mut renderer)
+                         .with_context(|gl| unsafe {
+@@ -152,6 +160,7 @@
+                     node: *node,
+                     renderer,
+                     intel_export_quirk,
++                    nvidia_export_quirk,
+                     allocator: Box::new(DmabufAllocator(allocator.clone())),
+                 })
+             })
+@@ -175,6 +184,7 @@
+     node: DrmNode,
+     renderer: GlowRenderer,
+     intel_export_quirk: bool,
++    nvidia_export_quirk: bool,
+     allocator: Box<dyn Allocator<Buffer = Dmabuf, Error = AnyError>>,
+ }
+ 
+@@ -207,6 +217,12 @@
+     }
+ 
+     fn should_do_cross_device_exports(&self) -> bool {
+-        !self.intel_export_quirk
+-    }
+-}
++        !(self.intel_export_quirk || self.nvidia_export_quirk)
++    }
++}
++
++// Restrict the workaround to the proprietary NVIDIA userspace/DRM path.
++// Nouveau, AMD, software renderers and the existing Intel quirk retain their policy.
++fn nvidia_cross_device_export_quirk(driver: &[u8]) -> bool {
++    matches!(driver, b"nvidia" | b"nvidia-drm")
++}

@@ -1,0 +1,23 @@
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -3085,9 +3085,17 @@
+             self.workspaces.active_mut(&output).unwrap()
+         };
+ 
+-        toplevel_info.new_toplevel(&window, workspace_state);
+-        toplevel_enter_output(&window, &output);
+-        toplevel_enter_workspace(&window, &workspace.handle);
++        // Skip publication, not mapping: X11 helpers may own a chain of menus.
++        // The foreign list also serves window capture, so keep standalone
++        // windows and modal prompts accessible even if they skip the taskbar.
++        let skip_listing = window.x11_surface().is_some_and(|x11| {
++            x11.is_skip_taskbar() && x11.is_transient_for().is_some() && !x11.is_modal()
++        });
++        if !skip_listing {
++            toplevel_info.new_toplevel(&window, workspace_state);
++            toplevel_enter_output(&window, &output);
++            toplevel_enter_workspace(&window, &workspace.handle);
++        }
+ 
+         let mut workspace_state = workspace_state.update();
+ 

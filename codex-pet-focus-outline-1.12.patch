@@ -1,0 +1,90 @@
+--- a/src/shell/element/mod.rs
++++ b/src/shell/element/mod.rs
+@@ -519,6 +519,11 @@
+         };
+ 
+         window.close();
++    }
++
++    /// Cosmetic only: never use client-supplied window metadata to change input or stacking.
++    pub(crate) fn draws_focus_outline(&self) -> bool {
++        !matches!(&self.element, CosmicMappedInternal::Window(w) if w.surface().is_codex_pet_overlay())
+     }
+ 
+     pub fn is_window(&self) -> bool {
+--- a/src/shell/element/surface.rs
++++ b/src/shell/element/surface.rs
+@@ -212,6 +212,20 @@
+ struct GlobalGeometry(Mutex<Option<Rectangle<i32, Global>>>);
+ 
+ impl CosmicSurface {
++    /// Match the native standalone pet by xdg metadata, without allocating on the render path.
++    pub(super) fn is_codex_pet_overlay(&self) -> bool {
++        let Some(top) = self.0.toplevel() else {
++            return false;
++        };
++        with_states(top.wl_surface(), |states| {
++            states.data_map.get::<XdgToplevelSurfaceData>().is_some_and(|data| {
++                let attrs = data.lock().unwrap();
++                attrs.app_id.as_deref() == Some("codex-desktop")
++                    && attrs.title.as_deref() == Some("Codex Pet Overlay")
++            })
++        })
++    }
++
+     pub fn title(&self) -> String {
+         let title = match self.0.underlying_surface() {
+             WindowSurface::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
+--- a/src/shell/layout/floating/mod.rs
++++ b/src/shell/layout/floating/mod.rs
+@@ -1677,7 +1677,7 @@
+                     );
+                 }
+ 
+-                if indicator_thickness > 0 {
++                if indicator_thickness > 0 && elem.draws_focus_outline() {
+                     let element = IndicatorShader::focus_element(
+                         renderer,
+                         Key::Window(Usage::FocusIndicator, elem.key()),
+--- a/src/shell/grabs/moving.rs
++++ b/src/shell/grabs/moving.rs
+@@ -152,7 +152,7 @@
+             .element()
+             .corner_radius(window_geo.size, self.indicator_thickness);
+ 
+-        if self.indicator_thickness > 0 {
++        if self.indicator_thickness > 0 && self.window.draws_focus_outline() {
+             push(
+                 IndicatorShader::focus_element(
+                     renderer,
+--- a/src/shell/layout/tiling/mod.rs
++++ b/src/shell/layout/tiling/mod.rs
+@@ -4960,7 +4960,7 @@
+         is_swap_mode,
+         |mapped, elem_geometry, geo, alpha, is_minimizing| {
+             let radius = mapped.corner_radius(geo.size.as_logical(), indicator_thickness);
+-            if is_minimizing && indicator_thickness > 0 {
++            if is_minimizing && indicator_thickness > 0 && mapped.draws_focus_outline() {
+                 push(CosmicMappedRenderElement::FocusIndicator(
+                     IndicatorShader::focus_element(
+                         renderer,
+@@ -5383,10 +5383,15 @@
+                             indicators.push(backdrop.into());
+                         }
+                     }
+-                    if swap_desc
+-                        .as_ref()
+-                        .is_none_or(|desc| desc.stack_window.is_none())
+-                        || focused.as_ref() == Some(&node_id)
++                    // Keep overview, swap and group indicators even for a tile containing a pet.
++                    let show_outline = is_overview
++                        || swap_desc.is_some()
++                        || !matches!(data, Data::Mapped { mapped, .. } if !mapped.draws_focus_outline());
++                    if show_outline
++                        && (swap_desc
++                            .as_ref()
++                            .is_none_or(|desc| desc.stack_window.is_none())
++                            || focused.as_ref() == Some(&node_id))
+                     {
+                         indicators.push(CosmicMappedRenderElement::FocusIndicator(
+                             IndicatorShader::focus_element(

@@ -1,0 +1,58 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 45586b03..00242d4a 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -3018,7 +3018,8 @@ impl State {
+         .flatten()
+     }
+ 
+-    pub fn apply_cursor_hint(
++    /// Constraint hints are client coordinates; scale them exactly once.
++    pub fn apply_client_cursor_hint(
+         &mut self,
+         surface: &WlSurface,
+         pointer: &PointerHandle<Self>,
+@@ -3029,7 +3030,17 @@ impl State {
+             return;
+         };
+         location = location.downscale(self.client_compositor_state(&client).client_scale());
++        self.apply_logical_cursor_position(surface, pointer, location, constraint);
++    }
+ 
++    /// Pointer-warp requests have already been scaled by Smithay.
++    pub fn apply_logical_cursor_position(
++        &mut self,
++        surface: &WlSurface,
++        pointer: &PointerHandle<Self>,
++        location: Point<f64, Logical>,
++        constraint: Option<&PointerConstraint>,
++    ) {
+         let point_and_output = {
+             let shell = self.common.shell.read();
+             let found = shell.workspaces.sets.iter().find_map(|(out, set)| {
+diff --git a/src/wayland/handlers/pointer_constraints.rs b/src/wayland/handlers/pointer_constraints.rs
+index 743b3b0b..e8c9ccdc 100644
+--- a/src/wayland/handlers/pointer_constraints.rs
++++ b/src/wayland/handlers/pointer_constraints.rs
+@@ -107,7 +107,7 @@ impl PointerConstraintsHandler for State {
+                 };
+ 
+                 if hint_surface == *surface {
+-                    self.apply_cursor_hint(surface, pointer, hint_location, Some(&constraint));
++                    self.apply_client_cursor_hint(surface, pointer, hint_location, Some(&constraint));
+                     seat.set_pointer_constraint_hint(None);
+                 }
+             }
+diff --git a/src/wayland/handlers/pointer_warp.rs b/src/wayland/handlers/pointer_warp.rs
+index 634817cf..1c59b0b0 100644
+--- a/src/wayland/handlers/pointer_warp.rs
++++ b/src/wayland/handlers/pointer_warp.rs
+@@ -38,7 +38,7 @@ impl PointerWarpHandler for State {
+         drop(shell);
+ 
+         if let Some(pointer_handle) = pointer_handle {
+-            self.apply_cursor_hint(&surface, &pointer_handle, pos, None);
++            self.apply_logical_cursor_position(&surface, &pointer_handle, pos, None);
+         }
+     }
+ }

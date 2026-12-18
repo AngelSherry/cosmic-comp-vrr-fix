@@ -1,0 +1,17 @@
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -5120,6 +5120,14 @@
+     ) -> OutputPresentationFeedback {
+         let mut output_presentation_feedback = OutputPresentationFeedback::new(output);
+ 
++        // A surface thread can finish an in-flight frame after its output's
++        // workspace set was removed. Do not take feedback (or the layer-map
++        // mutex) for that retired output: active_num() would panic and poison
++        // the layer map, crashing the main thread when the output is restored.
++        if !self.workspaces.sets.contains_key(output) {
++            return output_presentation_feedback;
++        }
++
+         if let Some(active) = self.active_space(output) {
+             for fs in active.get_fullscreen_surfaces() {
+                 fs.surface.take_presentation_feedback(

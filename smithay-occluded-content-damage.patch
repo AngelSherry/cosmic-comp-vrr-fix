@@ -1,0 +1,25 @@
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -580,8 +580,20 @@
+                         d.loc += element_loc;
+                         d
+                     })
+-                    .filter_map(|geo| geo.intersection(output_geo));
+-                self.damage.extend(element_output_damage);
++                    .filter_map(|geo| geo.intersection(output_geo))
++                    .collect::<Vec<_>>();
++                // Stable-instance content damage hidden by an opaque foreground
++                // cannot change the final image. Do this before saving damage
++                // history, otherwise every swapchain buffer redraws and copies
++                // unchanged foreground pixels when an obscured video updates.
++                // Use backdrop-aware visibility: effect capture regions have
++                // already been removed from this mask, so their inputs survive.
++                // Geometry/z-order/opacity changes stay on the conservative path
++                // above, including damage at an element's previous position.
++                self.damage.extend(Rectangle::subtract_rects_many_in_place(
++                    element_output_damage,
++                    visibility_opaque_regions.iter().copied(),
++                ));
+             }
+ 
+             let element_opaque_regions_start_index = self.opaque_regions.len();

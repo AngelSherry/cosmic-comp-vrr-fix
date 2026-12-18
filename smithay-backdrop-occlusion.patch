@@ -1,0 +1,80 @@
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1849,6 +1849,8 @@
+             Vec::with_capacity(elements.len());
+ 
+         let mut element_opaque_regions_workhouse = std::mem::take(&mut self.element_opaque_regions_workhouse);
++        // Do not discard backdrop inputs before the damage tracker can render them.
++        let mut visibility_opaque_regions = Vec::new();
+         for (index, element) in elements.iter().enumerate() {
+             let element_id = element.id();
+             let element_geometry = element.geometry(output_scale);
+@@ -1866,7 +1868,7 @@
+             element_opaque_regions_workhouse.push(element_output_geometry);
+             element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
+                 element_opaque_regions_workhouse,
+-                opaque_regions.iter().copied(),
++                visibility_opaque_regions.iter().copied(),
+             );
+             let element_visible_area = element_opaque_regions_workhouse
+                 .iter()
+@@ -1895,6 +1897,7 @@
+             );
+             let element_is_opaque = element_opaque_regions_workhouse.is_empty();
+ 
++            let visibility_start = opaque_regions.len();
+             opaque_regions.extend(
+                 element_opaque_regions
+                     .into_iter()
+@@ -1904,6 +1907,14 @@
+                     })
+                     .filter_map(|geo| geo.intersection(output_geometry)),
+             );
++
++            visibility_opaque_regions.extend_from_slice(&opaque_regions[visibility_start..]);
++            if element.is_framebuffer_effect() {
++                visibility_opaque_regions = Rectangle::subtract_rects_many_in_place(
++                    visibility_opaque_regions,
++                    [element_output_geometry],
++                );
++            }
+ 
+             // If the element is completely opaque and spans the whole output nothing below
+             // will be visible. In this case we can short-cut the whole loop and just mark all
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -499,6 +499,9 @@
+         let mut element_damage = std::mem::take(&mut self.element_damage);
+ 
+         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
++        // Visibility and final-composition opacity differ across a backdrop effect:
++        // pixels hidden by its foreground can still be sampled by the effect.
++        let mut visibility_opaque_regions = Vec::new();
+         let mut render_element_z_index = 0;
+         for element in elements.iter() {
+             let element_id = element.id();
+@@ -516,7 +519,7 @@
+             element_visible_area_workhouse.push(element_output_geometry);
+             element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
+                 element_visible_area_workhouse,
+-                self.opaque_regions.iter().copied(),
++                visibility_opaque_regions.iter().copied(),
+             );
+             let element_visible_area = element_visible_area_workhouse
+                 .iter()
+@@ -591,6 +594,15 @@
+                 })
+                 .filter_map(|geo| geo.intersection(output_geo));
+             self.opaque_regions.extend(element_opaque_regions);
++            visibility_opaque_regions.extend_from_slice(
++                &self.opaque_regions[element_opaque_regions_start_index..],
++            );
++            if element_is_framebuffer_effect {
++                visibility_opaque_regions = Rectangle::subtract_rects_many_in_place(
++                    visibility_opaque_regions,
++                    [element_output_geometry],
++                );
++            }
+             let element_opaque_regions_end_index = self.opaque_regions.len();
+             self.opaque_regions_index
+                 .push(element_opaque_regions_start_index..element_opaque_regions_end_index);

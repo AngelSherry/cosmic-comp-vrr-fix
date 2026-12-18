@@ -1,0 +1,15 @@
+[Unit]
+Description=Conditional COSMIC NVIDIA DRM master recovery after suspend
+After=systemd-suspend.service nvidia-resume.service
+Before=suspend.target
+ConditionPathExists=/sys/kernel/debug/dri
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/cosmic-nvidia-resume-guard
+TimeoutStartSec=45
+TimeoutStopSec=10
+UMask=0077
+
+[Install]
+WantedBy=suspend.target

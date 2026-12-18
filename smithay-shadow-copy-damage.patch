@@ -1,0 +1,24 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -2587,6 +2587,21 @@
+     .filter(|_| !is_new_buffer)
+     .unwrap_or(&damage_slice);
+ 
++    // Surface damage can overlap (including damage accumulated across commits).
++    // This is a copy, not another compositing pass: drawing an alpha texture
++    // twice after the clear would increase its alpha in the overlap. Keep the
++    // exact damage union, with each destination pixel drawn at most once.
++    let bounds = Rectangle::from_size(shadow_size);
++    let mut copy_damage = Vec::new();
++    for rect in damage.iter().filter_map(|rect| rect.intersection(bounds)) {
++        let uncovered = Rectangle::subtract_rects_many_in_place(
++            vec![rect],
++            copy_damage.iter().copied(),
++        );
++        copy_damage.extend(uncovered);
++    }
++    let damage = copy_damage.as_slice();
++
+     frame
+         .clear(Color32F::TRANSPARENT, damage)
+         .map_err(Error::Render)?;

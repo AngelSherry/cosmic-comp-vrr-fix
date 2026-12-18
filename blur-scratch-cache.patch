@@ -1,0 +1,50 @@
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -117,6 +117,11 @@
+ 
+ type BlurTexture<T> = Mutex<Option<T>>;
+ 
++// Separate cache key from the retained blur result. Both ping-pong textures
++// are overwritten by render_blur; keeping scratch avoids a GPU allocation on
++// every backdrop update without changing damage, blur passes or synchronization.
++struct BlurScratchTexture<T>(Mutex<Option<T>>);
++
+ #[derive(Debug)]
+ pub struct BlurState {
+     pub id: Id,
+@@ -407,10 +412,31 @@
+             texture_entry.as_ref().unwrap(),
+         )
+         .unwrap();
+-        let mut off_texture = renderer
+-            .as_mut()
+-            .create_buffer(Fourcc::Abgr8888, tex_size)
+-            .map_err(R::from_gles_error)?;
++        let scratch_ref = cache.get_or_insert_threadsafe(|| {
++            BlurScratchTexture::<R::TextureId>(Mutex::new(None))
++        });
++        let mut scratch_entry = scratch_ref.0.lock().unwrap();
++        // Renderer identity matters even when size is unchanged: outputs and
++        // workspace captures can move between GPUs. Never use an old-context
++        // scratch texture merely because its dimensions happen to match.
++        if scratch_entry.as_ref().is_some_and(|tex| {
++            tex.size() != tex_size
++                || R::tex_to_gl(&renderer.as_ref().context_id(), tex).is_none()
++        }) {
++            scratch_entry.take();
++        }
++        if scratch_entry.is_none() {
++            let gl_texture = renderer
++                .as_mut()
++                .create_buffer(Fourcc::Abgr8888, tex_size)
++                .map_err(R::from_gles_error)?;
++            *scratch_entry = Some(R::tex_from_gl(&renderer.as_ref().context_id(), gl_texture));
++        }
++        let mut off_texture = R::tex_to_gl(
++            &renderer.as_ref().context_id(),
++            scratch_entry.as_ref().unwrap(),
++        )
++        .unwrap();
+         std::mem::drop(renderer);
+ 
+         let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)

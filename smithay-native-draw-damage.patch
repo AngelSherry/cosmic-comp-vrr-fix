@@ -1,0 +1,16 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -1523,6 +1523,13 @@
+     <<R::Device as ApiDevice>::Renderer as RendererSuper>::Error: 'static,
+     <<T::Device as ApiDevice>::Renderer as RendererSuper>::Error: 'static,
+ {
++    /// Record destination-frame damage for commands issued through the native
++    /// frame (`AsMut`) rather than through `MultiFrame`'s drawing methods.
++    /// This updates the transfer region, not the scene's damage tracker.
++    pub fn add_damage(&mut self, damage: impl IntoIterator<Item = Rectangle<i32, Physical>>) {
++        self.damage.extend(damage);
++    }
++
+     fn flush_frame(&mut self) -> Result<(), Error<R, T>> {
+         if self.target.is_some() {
+             let sync = self.finish_internal()?;

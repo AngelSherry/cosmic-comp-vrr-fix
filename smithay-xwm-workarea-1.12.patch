@@ -1,0 +1,53 @@
+--- a/src/xwayland/xwm/mod.rs
++++ b/src/xwayland/xwm/mod.rs
+@@ -255,6 +255,8 @@
+             WM_STATE,
+             _NET_WM_CM_S0,
+             _NET_SUPPORTED,
++            _NET_WORKAREA,
++            _GTK_WORKAREAS_D0,
+             _NET_ACTIVE_WINDOW,
+             _NET_CLIENT_LIST,
+             _NET_CLIENT_LIST_STACKING,
+@@ -901,6 +903,8 @@
+ 
+         // Set some EWMH properties
+         let net_supported_base = [
++            atoms._NET_WORKAREA,
++            atoms._GTK_WORKAREAS_D0,
+             atoms._NET_WM_STATE,
+             atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+             atoms._NET_WM_STATE_MAXIMIZED_VERT,
+@@ -1401,6 +1405,32 @@
+     pub fn clear_xsettings(&mut self) -> Result<(), ConnectionError> {
+         self.xsettings.clear();
+         self.xsettings.update(&self.conn)
++    }
++
++    /// Publish the desktop work area and per-output GTK rectangles in X11 root pixels.
++    /// XWayland exposes one virtual desktop here, even when the compositor has multiple workspaces.
++    pub fn set_workareas(&self, desktop: Option<[u32; 4]>, outputs: &[[u32; 4]]) -> Result<(), ConnectionError> {
++        let root = self.screen.root;
++        if let Some(desktop) = desktop {
++            self.conn.change_property32(
++                PropMode::REPLACE,
++                root,
++                self.atoms._GTK_WORKAREAS_D0,
++                AtomEnum::CARDINAL,
++                outputs.as_flattened(),
++            )?;
++            self.conn.change_property32(
++                PropMode::REPLACE,
++                root,
++                self.atoms._NET_WORKAREA,
++                AtomEnum::CARDINAL,
++                &desktop,
++            )?;
++        } else {
++            self.conn.delete_property(root, self.atoms._GTK_WORKAREAS_D0)?;
++            self.conn.delete_property(root, self.atoms._NET_WORKAREA)?;
++        }
++        self.conn.flush()
+     }
+ 
+     /// Gets the current primary output as advertised by xrandr

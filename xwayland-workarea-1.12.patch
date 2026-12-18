@@ -1,0 +1,294 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -378,6 +378,7 @@
+     state::Common::refresh_focus(state);
+     OverlapNotifyState::refresh(state);
+     state.common.update_x11_stacking_order();
++    state.common.update_xwayland_workareas();
+     KeyboardLayoutState::refresh(state);
+     state.last_refresh = LastRefresh::At(Instant::now());
+ }
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -1,3 +1,5 @@
++mod workarea;
++
+ use std::{
+     ffi::OsString,
+     io::Write,
+@@ -73,6 +75,7 @@
+     pub clipboard_selection_dirty: Option<Vec<String>>,
+     pub primary_selection_dirty: Option<Vec<String>>,
+     pub xrdb_thread: Sender<(String, u32)>,
++    workareas: Option<workarea::Areas>,
+ }
+ 
+ fn xrdb_thread(rx: Receiver<(String, u32)>, display: u32) {
+@@ -156,6 +159,7 @@
+                         clipboard_selection_dirty: None,
+                         primary_selection_dirty: None,
+                         xrdb_thread: tx,
++                        workareas: None,
+                     });
+ 
+                     let wm = match X11Wm::start_wm(
+@@ -174,10 +178,11 @@
+                     let xwayland_state = data.common.xwayland_state.as_mut().unwrap();
+                     xwayland_state.xwm = Some(wm);
+                     xwayland_state.reload_cursor(1., data.common.config.cosmic_conf.cursor_size);
+-                    data.notify_ready();
+-
++                    // A replacement X server starts with its own scale and empty root properties.
++                    data.common.xwayland_scale = None;
+                     data.common.update_xwayland_settings();
+                     data.common.update_xwayland_primary_output();
++                    data.notify_ready();
+                 }
+                 XWaylandEvent::Error => {
+                     if let Some(mut xwayland_state) = data.common.xwayland_state.take() {
+@@ -761,6 +766,7 @@
+                 self.xwayland_scale = Some(new_scale);
+             }
+         }
++        self.update_xwayland_workareas();
+     }
+ 
+     pub fn update_xwayland_primary_output(&mut self) {
+@@ -939,50 +945,63 @@
+         h: Option<u32>,
+         _reorder: Option<Reorder>,
+     ) {
+-        // We only allow floating X11 windows to resize themselves. Nothing else
+-        let shell = self.common.shell.read();
+-
+         if window.is_fullscreen() {
+             let _ = window.configure(None);
+             return;
+         }
+ 
++        let mut shell = self.common.shell.write();
+         if let Some(mapped) = shell
+             .element_for_surface(&window)
+             .filter(|mapped| !mapped.is_minimized())
++            .cloned()
+         {
+-            let current_geo = if let Some(workspace) = shell.space_for(mapped) {
+-                workspace
+-                    .element_geometry(mapped)
+-                    .filter(|_| workspace.is_floating(&window))
+-                    .map(|geo| geo.to_global(workspace.output()))
+-            } else if let Some((output, set)) = shell
+-                .workspaces
+-                .sets
+-                .iter()
+-                .find(|(_, set)| set.sticky_layer.mapped().any(|m| m == mapped))
++            // Only floating X11 windows can resize themselves.
++            let layer = if let Some(workspace) = shell.space_for_mut(&mapped) {
++                Some((workspace.output().clone(), &mut workspace.floating_layer))
++            } else {
++                shell
++                    .workspaces
++                    .sets
++                    .iter_mut()
++                    .find(|(_, set)| set.sticky_layer.mapped().any(|m| m == &mapped))
++                    .map(|(output, set)| (output.clone(), &mut set.sticky_layer))
++            };
++            if let Some((output, layer)) = layer
++                && let Some(current) = layer.element_geometry(&mapped)
+             {
+-                Some(
+-                    set.sticky_layer
+-                        .element_geometry(mapped)
+-                        .unwrap()
+-                        .to_global(output),
+-                )
+-            } else {
+-                None
+-            };
+-
+-            if let Some(current_geo) = current_geo {
+-                let ssd_height = mapped.ssd_height(false).unwrap_or(0);
+-                mapped.set_geometry(Rectangle::new(
+-                    current_geo.loc,
++                let current = current.to_global(&output);
++                let ssd = mapped.ssd_height(false).unwrap_or(0);
++                let mut geo = Rectangle::new(
++                    current.loc,
+                     (
+-                        w.map(|w| w as i32).unwrap_or(current_geo.size.w),
+-                        h.map(|h| h as i32 + ssd_height)
+-                            .unwrap_or(current_geo.size.h),
++                        w.map(|w| w as i32).unwrap_or(current.size.w),
++                        h.map(|h| h as i32 + ssd).unwrap_or(current.size.h),
+                     )
+                         .into(),
+-                ))
++                );
++                // Some CSD clients implement maximize with a single MoveResize
++                // instead of _NET_WM_STATE. Resizing at the old origin would
++                // leave the bottom and right edges outside the work area.
++                if let (Some(x), Some(y), Some(_), Some(_)) = (x, y, w, h)
++                    && ssd == 0
++                    && !mapped.is_stack()
++                    && !mapped.is_maximized(true)
++                    && window.frame_extents() == Default::default()
++                {
++                    let requested = Rectangle::new((x, y).into(), geo.size);
++                    let area = smithay::desktop::layer_map_for_output(&output)
++                        .non_exclusive_zone()
++                        .as_local()
++                        .to_global(&output);
++                    if workarea::client_placement(current, requested, area) {
++                        geo.loc = requested.loc;
++                        layer
++                            .space
++                            .relocate_element(&mapped, geo.loc.to_local(&output).as_logical());
++                    }
++                }
++                mapped.set_geometry(geo);
+             } else {
+                 let _ = window.configure(None); // ack and force old state
+             }
+--- /dev/null
++++ b/src/xwayland/workarea.rs
+@@ -0,0 +1,140 @@
++//! EWMH has one work area per X desktop; GTK additionally lets Wine and other
++//! X11 clients query a separate rectangle for each monitor on desktop zero.
++use smallvec::SmallVec;
++use smithay::desktop::layer_map_for_output;
++use tracing::warn;
++
++use crate::{state::Common, utils::geometry::Global};
++use smithay::utils::Rectangle;
++
++pub(super) type Areas = SmallVec<[[u32; 4]; 4]>;
++
++// Use the same global origin and unrounded mode/scale as Smithay's xdg_output.
++// Scaling a rounded logical width (e.g. 1707 * 1.5) can extend past the X screen.
++// Match a reserved edge to the corresponding compositor coordinate, while an
++// unreserved far edge always lands exactly at the end of the XWayland output.
++fn axis(origin: i32, pixels: i32, scale: f64, client: f64, pos: i32, len: i32) -> (i32, i32) {
++    let logical = f64::from(pixels) / scale;
++    let extent = (logical * client).round() as i32;
++    let edge = |p: i32| {
++        if p >= logical.round() as i32 {
++            extent
++        } else {
++            ((f64::from(p) * client).round() as i32).clamp(0, extent)
++        }
++    };
++    let start = edge(pos);
++    let end = edge(pos.saturating_add(len));
++    (
++        (f64::from(origin) * client).round() as i32 + start,
++        end - start,
++    )
++}
++
++fn desktop(areas: &[[u32; 4]]) -> Option<[u32; 4]> {
++    let mut bounds = None;
++    for &[x, y, w, h] in areas {
++        let (x, y) = (x as i32, y as i32);
++        let (r, b) = (x + w as i32, y + h as i32);
++        bounds = Some(match bounds {
++            None => (x, y, r, b),
++            Some((l, t, right, bottom)) => (x.min(l), y.min(t), r.max(right), b.max(bottom)),
++        });
++    }
++    bounds.map(|(x, y, r, b)| [x as u32, y as u32, (r - x) as u32, (b - y) as u32])
++}
++
++// Keep normal positioning under compositor control. Only honor an explicit
++// work-area fit, or a smaller restore request wholly inside that same area.
++pub(super) fn client_placement(
++    current: Rectangle<i32, Global>,
++    requested: Rectangle<i32, Global>,
++    area: Rectangle<i32, Global>,
++) -> bool {
++    requested == area
++        || (current == area && requested.size != area.size && area.contains_rect(requested))
++}
++
++impl Common {
++    pub(crate) fn update_xwayland_workareas(&mut self) {
++        let Some(state) = self.xwayland_state.as_mut() else {
++            return;
++        };
++        let Some(wm) = state.xwm.as_ref() else { return };
++        let client = self.xwayland_scale.unwrap_or(1.0);
++        let mut areas = Areas::new();
++        for output in self.shell.read().outputs() {
++            let Some(mode) = output.current_mode() else {
++                continue;
++            };
++            let size = output.current_transform().transform_size(mode.size);
++            let scale = output.current_scale().fractional_scale();
++            let loc = output.current_location();
++            let zone = layer_map_for_output(output).non_exclusive_zone();
++            let (x, w) = axis(loc.x, size.w, scale, client, zone.loc.x, zone.size.w);
++            let (y, h) = axis(loc.y, size.h, scale, client, zone.loc.y, zone.size.h);
++            if w > 0 && h > 0 {
++                areas.push([x as u32, y as u32, w as u32, h as u32]);
++            }
++        }
++        // Refresh also covers unmaps, layer resizes and output changes. Do not
++        // emit PropertyNotify on unrelated commits or every rendered frame.
++        if state.workareas.as_ref() == Some(&areas) {
++            return;
++        }
++        match wm.set_workareas(desktop(&areas), &areas) {
++            Ok(()) => state.workareas = Some(areas),
++            Err(err) => warn!(?err, "Failed to publish XWayland work areas"),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fractional_panel_and_dock() {
++        assert_eq!(axis(0, 2560, 1.5, 1.5, 0, 1707), (0, 2560));
++        assert_eq!(axis(0, 1440, 1.5, 1.5, 32, 856), (48, 1284));
++        assert_eq!(axis(0, 1440, 1.5, 1.0, 32, 856), (32, 856));
++        assert_eq!(axis(0, 1440, 1.5, 2.0, 32, 856), (64, 1712));
++    }
++
++    #[test]
++    fn mixed_scale_and_rounded_edges() {
++        assert_eq!(axis(1707, 1920, 1.0, 1.5, 0, 1920), (2561, 2880));
++        assert_eq!(axis(0, 2560, 1.5, 1.5, 41, 1666), (62, 2498));
++        assert_eq!(axis(0, 1921, 1.25, 1.25, 0, 1537), (0, 1921));
++        assert_eq!(axis(0, 1920, 1.0, 1.0, 0, 1300), (0, 1300));
++    }
++
++    #[test]
++    fn client_fit_and_restore_only() {
++        let area = Rectangle::new((1707, 32).into(), (1280, 696).into());
++        let win = Rectangle::new((1897, 120).into(), (480, 320).into());
++        let moved = Rectangle::new((1900, 120).into(), win.size);
++        let other_head = Rectangle::new((0, 32).into(), area.size);
++        let behind_panel = Rectangle::new((1707, 0).into(), win.size);
++        assert!(client_placement(win, area, area));
++        assert!(client_placement(area, win, area));
++        assert!(!client_placement(win, moved, area));
++        assert!(!client_placement(win, other_head, area));
++        assert!(!client_placement(area, behind_panel, area));
++        assert!(!client_placement(
++            win,
++            Rectangle::new(win.loc, area.size),
++            area
++        ));
++    }
++
++    #[test]
++    fn output_changes() {
++        let a = [0, 48, 2560, 1284];
++        let b = [2561, 90, 2880, 1530];
++        assert_eq!(desktop(&[a, b]), Some([0, 48, 5441, 1572]));
++        assert_eq!(desktop(&[b, a]), desktop(&[a, b]));
++        assert_eq!(desktop(&[a]), Some(a));
++        assert_eq!(desktop(&[]), None);
++    }
++}

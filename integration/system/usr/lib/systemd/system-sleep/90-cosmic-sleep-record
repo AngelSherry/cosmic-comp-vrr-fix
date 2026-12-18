@@ -1,0 +1,5 @@
+#!/bin/sh
+# Observational only. Never prevent sleep/recovery if recording is unavailable.
+case "$1" in pre|post) ;; *) exit 0 ;; esac
+/usr/bin/timeout --kill-after=1s 5s /usr/local/libexec/cosmic-sleep-record "$1" "$2" || /usr/bin/printf '%s\n' 'cosmic-sleep-record: incomplete marker; recording failed or timed out' >&2
+exit 0

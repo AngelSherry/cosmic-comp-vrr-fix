@@ -1,0 +1,218 @@
+diff --git a/data/keybindings.ron b/data/keybindings.ron
+index 6efd857a..8774a5c8 100644
+--- a/data/keybindings.ron
++++ b/data/keybindings.ron
+@@ -84,6 +84,7 @@
+     (modifiers: [Super], key: "s"): ToggleStacking,
+     (modifiers: [Super], key: "y"): ToggleTiling,
+     (modifiers: [Super], key: "g"): ToggleWindowFloating,
++    (modifiers: [Super], key: "p"): ToggleSticky,
+     (modifiers: [Super], key: "x"): SwapWindow,
+ 
+     (modifiers: [Super], key: "m"): Maximize,
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index be509e72..29d8befe 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -41,6 +41,7 @@ use std::{
+     sync::{Arc, atomic::AtomicBool},
+ };
+ use tracing::{error, warn};
++use xkbcommon::xkb::Keycode;
+ 
+ mod input_config;
+ pub mod key_bindings;
+@@ -83,6 +84,26 @@ pub struct DynamicConfig {
+     accessibility_filter: (Option<PathBuf>, ScreenFilter),
+ }
+ 
++/// Load the user-configurable shortcuts and add compositor-owned fallbacks that
++/// must remain available even when an older installed defaults file is cached.
++///
++/// `insert_default_binding` deliberately does not override a user binding: it
++/// only inserts Super+P when ToggleSticky has no binding and Super+P itself is
++/// not occupied (including by an explicit `Disable` entry).
++fn compositor_shortcuts(config: &cosmic_config::Config) -> Shortcuts {
++    let mut configured = shortcuts::shortcuts(config);
++    configured.insert_default_binding(
++        shortcuts::Modifiers {
++            logo: true,
++            ..Default::default()
++        },
++        std::iter::once(Keysym::p),
++        std::iter::empty::<Keycode>(),
++        shortcuts::Action::ToggleSticky,
++    );
++    configured
++}
++
+ #[derive(Default, Debug, Deserialize, Serialize)]
+ pub struct NumlockStateConfig {
+     pub last_state: bool,
+@@ -265,7 +286,7 @@ impl Config {
+         // Kiosk mode disables shortcuts
+         if !kiosk_mode {
+             system_actions = shortcuts::system_actions(&settings_context);
+-            shortcuts = shortcuts::shortcuts(&settings_context);
++            shortcuts = compositor_shortcuts(&settings_context);
+ 
+             // Listen for updates to the keybindings config.
+             match cosmic_config::calloop::ConfigWatchSource::new(&settings_context) {
+@@ -277,7 +298,7 @@ impl Config {
+                                     // Reload the keyboard shortcuts config.
+                                     "custom" | "defaults" => {
+                                         state.common.config.shortcuts =
+-                                            shortcuts::shortcuts(&config);
++                                            compositor_shortcuts(&config);
+                                     }
+ 
+                                     "system_actions" => {
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 39cfb7f3..0f62b6ae 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -945,8 +945,9 @@ impl State {
+                             Some(PointerFocusTarget::ResizeFork(_))
+                         );
+                         if let Some(target) = under.filter(|_| !on_resize_fork) {
++                            let modifiers = self.source_modifiers(&backend_id, &seat);
+                             if let Some(surface) = target.toplevel().map(Cow::into_owned)
+-                                && self.source_modifiers(&backend_id, &seat).logo
++                                && modifiers.logo
+                                 && !shortcuts_inhibited
+                             {
+                                 let seat_clone = seat.clone();
+@@ -1006,6 +1007,30 @@ impl State {
+                                                 },
+                                             );
+                                         }
++                                        smithay::backend::input::MouseButton::Right
++                                            if modifiers.alt
++                                                && !modifiers.ctrl
++                                                && !modifiers.shift =>
++                                        {
++                                            supress_button();
++                                            let backend_id = backend_id.clone();
++                                            self.common.event_loop_handle.insert_idle(
++                                                move |state| {
++                                                    let shell = state.common.shell.read();
++                                                    let res = shell.menu_request_at_global(
++                                                        &surface,
++                                                        &seat_clone,
++                                                        serial,
++                                                        global_position.to_i32_round(),
++                                                        false,
++                                                        &state.common.config,
++                                                        &state.common.event_loop_handle,
++                                                    );
++                                                    drop(shell);
++                                                    dispatch_grab(res, seat_clone, &backend_id, serial, state);
++                                                },
++                                            );
++                                        }
+                                         smithay::backend::input::MouseButton::Right => {
+                                             supress_button();
+                                             let backend_id = backend_id.clone();
+@@ -1125,7 +1150,17 @@ impl State {
+                     );
+                     ptr.frame(self);
+                 } else if event.state() == ButtonState::Released {
+-                    ptr.unset_grab(self, serial, event.time())
++                    // The invocation press was suppressed and never passed to PointerHandle, so
++                    // MenuGrab must not receive its unmatched release either.  Forwarding that
++                    // release can activate the menu row under the pointer (or simply dismiss the
++                    // menu) as soon as the user lets go.  Move/resize grabs, on the other hand,
++                    // deliberately use the suppressed release as their end signal.
++                    let menu_grabbed = ptr
++                        .with_grab(|_, grab| grab.is::<MenuGrab>())
++                        .unwrap_or(false);
++                    if !menu_grabbed {
++                        ptr.unset_grab(self, serial, event.time())
++                    }
+                 }
+             }
+             InputEvent::PointerAxis { event, .. } => {
+diff --git a/src/shell/grabs/menu/default.rs b/src/shell/grabs/menu/default.rs
+index 255e4553..d5115677 100644
+--- a/src/shell/grabs/menu/default.rs
++++ b/src/shell/grabs/menu/default.rs
+@@ -589,6 +589,7 @@ pub fn window_items(
+                     shell.toggle_sticky(&seat, &mapped);
+                 });
+             })
++            .shortcut(config.shortcut_for_action(&Action::ToggleSticky))
+             .toggled(is_sticky),
+         ),
+         Some(Item::Separator),
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index 108307b1..63b57962 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -3810,6 +3810,59 @@ impl Shell {
+         target_stack: bool,
+         config: &Config,
+         evlh: &LoopHandle<'static, State>,
++    ) -> Option<(MenuGrab, Focus)> {
++        self.menu_request_with_position(
++            is_client_initiated,
++            surface,
++            seat,
++            serial,
++            location,
++            None,
++            target_stack,
++            config,
++            evlh,
++        )
++    }
++
++    /// Open a compositor window menu at an already resolved global pointer position.
++    ///
++    /// This is used for undecorated windows, such as browser picture-in-picture
++    /// toplevels, which have no title bar and do not issue
++    /// `xdg_toplevel.show_window_menu` themselves.
++    pub fn menu_request_at_global(
++        &self,
++        surface: &WlSurface,
++        seat: &Seat<State>,
++        serial: impl Into<Option<Serial>>,
++        global_position: Point<i32, Global>,
++        target_stack: bool,
++        config: &Config,
++        evlh: &LoopHandle<'static, State>,
++    ) -> Option<(MenuGrab, Focus)> {
++        self.menu_request_with_position(
++            false,
++            surface,
++            seat,
++            serial,
++            Point::default(),
++            Some(global_position),
++            target_stack,
++            config,
++            evlh,
++        )
++    }
++
++    fn menu_request_with_position(
++        &self,
++        is_client_initiated: bool,
++        surface: &WlSurface,
++        seat: &Seat<State>,
++        serial: impl Into<Option<Serial>>,
++        location: Point<i32, Logical>,
++        global_position_override: Option<Point<i32, Global>>,
++        target_stack: bool,
++        config: &Config,
++        evlh: &LoopHandle<'static, State>,
+     ) -> Option<(MenuGrab, Focus)> {
+         let serial = serial.into();
+         let Some(GrabStartData::Pointer(start_data)) =
+@@ -3918,6 +3971,7 @@ impl Shell {
+         } else {
+             return None;
+         };
++        let global_position = global_position_override.unwrap_or(global_position);
+ 
+         let mut theme = self.theme.clone();
+         theme.transparent = theme.cosmic().frosted_windows;

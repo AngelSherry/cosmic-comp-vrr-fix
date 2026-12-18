@@ -1,0 +1,137 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -81,6 +81,7 @@
+ pub mod gbm;
+ mod memory_layout;
+ mod copy_damage;
++pub mod transfer_diagnostics;
+ 
+ /// Tracks available gpus from a given [`GraphicsApi`]
+ #[derive(Debug)]
+@@ -1615,6 +1616,8 @@
+                         .map(|(x, y, w, h)| Rectangle::<i32, BufferCoords>::new((x, y).into(), (w, h).into())
+                             .to_logical(1, Transform::Normal, &buffer_size).to_physical(1))
+                         .collect::<Vec<_>>();
++                    transfer_diagnostics::record("frame_gpu", render.node().dev_id(), target.device.node().dev_id(),
++                        (buffer_size.w, buffer_size.h), || damage.iter().map(|r| (r.size.w.max(0) as u64)*(r.size.h.max(0) as u64)).sum());
+                     let mut frame = target
+                         .device
+                         .renderer_mut()
+@@ -1679,6 +1682,8 @@
+                     copy_rects = Vec::from([Rectangle::from_size(buffer_size)]);
+                 }
+ 
++                transfer_diagnostics::record("frame_cpu_read", render.node().dev_id(), target.device.node().dev_id(),
++                    (buffer_size.w, buffer_size.h), || copy_rects.iter().map(|r| (r.size.w.max(0) as u64)*(r.size.h.max(0) as u64)).sum());
+                 let mut mappings = Vec::new();
+                 for rect in copy_rects {
+                     let mapping = (
+@@ -2607,6 +2612,7 @@
+         (slot.insert((shadow_buffer, target_texture, None)), true)
+     };
+ 
++    let trace_nodes = (src.node().dev_id(), target.as_ref().map_or(src.node().dev_id(), |d| d.node().dev_id()));
+     let src_renderer = src.renderer_mut();
+     if let Some(sync) = existing_sync_point.take() {
+         if let Err(err) = src_renderer.wait(&sync) {
+@@ -2643,6 +2649,8 @@
+         copy_damage.extend(uncovered);
+     }
+     let damage = copy_damage.as_slice();
++    transfer_diagnostics::record("surface_gpu_shadow", trace_nodes.0, trace_nodes.1,
++        (shadow_size.w, shadow_size.h), || damage.iter().map(|r| (r.size.w.max(0) as u64)*(r.size.h.max(0) as u64)).sum());
+ 
+     frame
+         .clear(Color32F::TRANSPARENT, damage)
+@@ -2695,6 +2703,11 @@
+         // TODO: Re-evaluate this, once we support vulkan
+         .unwrap_or(Fourcc::Abgr8888);
+ 
++    transfer_diagnostics::record("surface_cpu_request", src.node().dev_id(), target.node().dev_id(),
++        (src_texture.width() as i32, src_texture.height() as i32), || {
++            damage.map_or((src_texture.width() as u64)*(src_texture.height() as u64), |d|
++                d.iter().map(|r| (r.size.w.max(0) as u64)*(r.size.h.max(0) as u64)).sum())
++        });
+     let texture_rect = Rectangle::from_size((src_texture.width() as i32, src_texture.height() as i32).into());
+     let damage = damage.map(|damage| {
+         damage
+--- /dev/null
++++ b/src/backend/renderer/multigpu/transfer_diagnostics.rs
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++//! Opt-in bounded counters; no pixels, client identities or rendering changes.
++use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
++const MAX_WINDOW_MS: u64 = 120_000;
++const MAX_KEYS: usize = 64;
++#[derive(Default)]
++struct Count { calls: u64, pixels: u64 }
++struct State {
++    next_poll: Instant, active_until: Option<Instant>, last_report: Instant,
++    counts: BTreeMap<(&'static str, u64, u64, i32, i32), Count>,
++}
++impl State {
++    fn new() -> Self { let now=Instant::now(); Self { next_poll:now, active_until:None, last_report:now, counts:BTreeMap::new() } }
++    fn flush(&mut self, now: Instant) {
++        if !self.counts.is_empty() {
++            #[cfg(not(test))]
++            for ((kind, source, target, width, height), count) in &self.counts {
++                tracing::warn!(thread=?std::thread::current().id(), kind, source, target, width, height, calls=count.calls,
++                    pixels=count.pixels, interval_ms=self.last_report.elapsed().as_millis() as u64,
++                    "COSMIC_TRANSFER_COUNTER");
++            }
++            self.counts.clear();
++        }
++        self.last_report=now;
++    }
++    fn enabled(&mut self, now: Instant) -> bool {
++        if now >= self.next_poll {
++            self.next_poll=now+Duration::from_secs(1);
++            let old_active=self.active_until.is_some_and(|d|now<d);
++            let remaining=std::env::var_os("XDG_RUNTIME_DIR").and_then(|dir| {
++                let path=std::path::PathBuf::from(dir).join("cosmic-transfer-trace.deadline");
++                let metadata=std::fs::metadata(&path).ok()?;
++                if !metadata.is_file() || metadata.len()>32 {return None;}
++                let value=std::fs::read_to_string(path).ok()?;
++                let epoch=SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
++                remaining_ms(&value,epoch)
++            });
++            self.active_until=remaining.map(|ms|now+Duration::from_millis(ms));
++            if !old_active && self.active_until.is_some() {self.last_report=now;}
++        }
++        let active=self.active_until.is_some_and(|d|now<d);
++        if !active || now.duration_since(self.last_report)>=Duration::from_secs(2) {self.flush(now);}
++        active
++    }
++    fn add(&mut self, key: (&'static str,u64,u64,i32,i32), pixels:u64) {
++        if !self.counts.contains_key(&key) && self.counts.len()>=MAX_KEYS {return;}
++        let c=self.counts.entry(key).or_default();c.calls=c.calls.saturating_add(1);c.pixels=c.pixels.saturating_add(pixels);
++    }
++}
++fn remaining_ms(value:&str, now:u64)->Option<u64> {
++    let duration=value.trim().parse::<u64>().ok()?.checked_sub(now)?;
++    (duration>0 && duration<=MAX_WINDOW_MS).then_some(duration)
++}
++thread_local! {static STATE: RefCell<State> = RefCell::new(State::new());}
++/// Pixel counts are requested/submitted work, not bus bytes or GPU timing.
++/// A closed gate does not evaluate the pixel-count closure.
++pub fn record(kind:&'static str, source:u64, target:u64, size:(i32,i32), pixels:impl FnOnce()->u64) {
++    STATE.with(|state| {
++        let Ok(mut state)=state.try_borrow_mut() else {return;};
++        if state.enabled(Instant::now()) {state.add((kind,source,target,size.0,size.1),pixels());}
++    });
++}
++#[cfg(test)] mod tests {
++    use super::*;
++    #[test] fn deadlines_are_bounded() {assert_eq!(remaining_ms("1600",1000),Some(600));for s in ["0","1000","999","121001","abc","18446744073709551615"] {assert_eq!(remaining_ms(s,1000),None);}}
++    #[test] fn keys_bounded_and_saturating() {let mut s=State::new();for i in 0..100 {s.add(("gpu",i,2,10,10),100);}assert_eq!(s.counts.len(),64);s.add(("gpu",0,2,10,10),u64::MAX);assert_eq!(s.counts[&("gpu",0,2,10,10)].pixels,u64::MAX);}
++    #[test] fn disabled_does_not_evaluate_work() {
++        STATE.with(|s| {let mut s=s.borrow_mut();s.next_poll=Instant::now()+Duration::from_secs(10);s.active_until=None;});
++        record("test",1,2,(10,10),||panic!("disabled counter evaluated pixel work"));
++    }
++    #[test] fn enabled_counts_then_flushes() {
++        STATE.with(|s| {let mut s=s.borrow_mut();s.next_poll=Instant::now()+Duration::from_secs(10);s.active_until=Some(s.next_poll);});
++        record("test",1,2,(10,10),||100);
++        STATE.with(|s| {let mut s=s.borrow_mut();assert_eq!(s.counts[&("test",1,2,10,10)].pixels,100);s.flush(Instant::now());assert!(s.counts.is_empty());});
++    }
++    #[test] fn empty_flush_is_safe() {let mut s=State::new();s.flush(Instant::now());assert!(s.counts.is_empty());}
++}

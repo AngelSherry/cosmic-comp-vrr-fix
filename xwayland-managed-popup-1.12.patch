@@ -1,0 +1,218 @@
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -1,3 +1,4 @@
++pub(crate) mod popup;
+ mod workarea;
+ 
+ use std::{
+@@ -980,22 +981,27 @@
+                     )
+                         .into(),
+                 );
+-                // Some CSD clients implement maximize with a single MoveResize
+-                // instead of _NET_WM_STATE. Resizing at the old origin would
+-                // leave the bottom and right edges outside the work area.
+-                if let (Some(x), Some(y), Some(_), Some(_)) = (x, y, w, h)
+-                    && ssd == 0
++                if ssd == 0
+                     && !mapped.is_stack()
+                     && !mapped.is_maximized(true)
+                     && window.frame_extents() == Default::default()
+                 {
+-                    let requested = Rectangle::new((x, y).into(), geo.size);
+-                    let area = smithay::desktop::layer_map_for_output(&output)
+-                        .non_exclusive_zone()
+-                        .as_local()
+-                        .to_global(&output);
+-                    if workarea::client_placement(current, requested, area) {
+-                        geo.loc = requested.loc;
++                    if let Some(popup) =
++                        popup::configure(&window, &output, current.loc, (x, y, w, h))
++                    {
++                        geo = popup;
++                    } else if let (Some(x), Some(y), Some(_), Some(_)) = (x, y, w, h) {
++                        // Preserve the separate CSD maximize/restore policy.
++                        let requested = Rectangle::new((x, y).into(), geo.size);
++                        let area = smithay::desktop::layer_map_for_output(&output)
++                            .non_exclusive_zone()
++                            .as_local()
++                            .to_global(&output);
++                        if workarea::client_placement(current, requested, area) {
++                            geo.loc = requested.loc;
++                        }
++                    }
++                    if geo.loc != current.loc {
+                         layer
+                             .space
+                             .relocate_element(&mapped, geo.loc.to_local(&output).as_logical());
+@@ -1006,7 +1012,13 @@
+                 let _ = window.configure(None); // ack and force old state
+             }
+         } else {
+-            let mut current_geo = window.geometry();
++            // geometry() is surface-local; a size-only request before the
++            // menu maps must not reset its previously requested root origin.
++            let mut current_geo = if popup::positioned(&window) {
++                window.last_configure()
++            } else {
++                window.geometry()
++            };
+             if let Some(x) = x {
+                 current_geo.loc.x = x;
+             }
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -3142,7 +3142,12 @@
+                     .floating_layer
+                     .map_centered_on(mapped.clone(), anchor);
+             } else {
+-                workspace.floating_layer.map(mapped.clone(), None);
++                // A managed menu may be transient for an invisible helper. Its
++                // own requested origin is already relative to the X root.
++                let position = window
++                    .x11_surface()
++                    .and_then(|x11| crate::xwayland::popup::initial(x11, &workspace_output));
++                workspace.floating_layer.map(mapped.clone(), position);
+             }
+         } else {
+             for mapped in workspace
+--- /dev/null
++++ b/src/xwayland/popup.rs
+@@ -0,0 +1,137 @@
++//! Managed X11 popup menus use root coordinates, not parent-relative positions.
++//! X11Surface::last_configure and ConfigureRequest are already logical.
++use crate::utils::prelude::*;
++use smithay::{
++    desktop::layer_map_for_output,
++    output::Output,
++    reexports::x11rb::protocol::xproto::Gravity,
++    utils::{Point, Rectangle},
++    xwayland::{X11Surface, xwm::WmWindowType},
++};
++
++pub(super) fn positioned(window: &X11Surface) -> bool {
++    if window.is_override_redirect()
++        || window.is_modal()
++        || window.is_maximized()
++        || window.is_fullscreen()
++        || window.frame_extents() != Default::default()
++    {
++        return false;
++    }
++    match window.window_type() {
++        Some(
++            WmWindowType::DropdownMenu
++            | WmWindowType::PopupMenu
++            | WmWindowType::Combo
++            | WmWindowType::Tooltip,
++        ) => true,
++        // Some toolkits (including Wine) map a menu as a managed, fixed-size
++        // transient dialog. Do not change the policy for normal/modal dialogs.
++        Some(WmWindowType::Dialog) => {
++            window.is_transient_for().is_some()
++                && window.is_skip_taskbar()
++                && window.is_decorated() // Explicitly no WM decorations (Motif).
++                && window.size_hints().is_some_and(|hints| {
++                    hints.position.is_some()
++                        && hints.win_gravity == Some(Gravity::STATIC)
++                        && hints.min_size.is_some_and(|(w,h)| w>0 && h>0)
++                        && hints.min_size == hints.max_size
++                })
++        }
++        _ => false,
++    }
++}
++
++fn fit(rect: Rectangle<i32, Local>, area: Rectangle<i32, Local>) -> Point<i32, Local> {
++    let room = area.size - rect.size;
++    Point::new(
++        rect.loc.x.clamp(area.loc.x, area.loc.x + room.w.max(0)),
++        rect.loc.y.clamp(area.loc.y, area.loc.y + room.h.max(0)),
++    )
++}
++
++fn place(output: &Output, requested: Rectangle<i32, Global>) -> Point<i32, Local> {
++    let area = layer_map_for_output(output).non_exclusive_zone().as_local();
++    fit(requested.to_local(output), area)
++}
++
++pub(crate) fn initial(window: &X11Surface, output: &Output) -> Option<Point<i32, Local>> {
++    positioned(window).then(|| place(output, window.last_configure().as_global()))
++}
++
++// A client can send several partial ConfigureRequests before the first resized
++// buffer is displayed. Missing dimensions belong to the latest requested
++// rectangle, NOT the older committed surface returned by Space::element_geometry.
++pub(super) fn configure(
++    window: &X11Surface,
++    output: &Output,
++    origin: Point<i32, Global>,
++    change: (Option<i32>, Option<i32>, Option<u32>, Option<u32>),
++) -> Option<Rectangle<i32, Global>> {
++    if !positioned(window) {
++        return None;
++    }
++    let last = window
++        .buffered_configure()
++        .or_else(|| window.pending_configure())
++        .unwrap_or_else(|| window.last_configure());
++    let mut rect = merge(origin, last.as_global().size, change);
++    rect.loc = place(output, rect).to_global(output);
++    Some(rect)
++}
++
++fn merge(
++    origin: Point<i32, Global>,
++    size: smithay::utils::Size<i32, Global>,
++    (x, y, w, h): (Option<i32>, Option<i32>, Option<u32>, Option<u32>),
++) -> Rectangle<i32, Global> {
++    Rectangle::new(
++        (x.unwrap_or(origin.x), y.unwrap_or(origin.y)).into(),
++        (
++            w.map_or(size.w, |v| v as i32),
++            h.map_or(size.h, |v| v as i32),
++        )
++            .into(),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn partial_menu_changes_keep_latest_requested_width() {
++        let first = merge(
++            (3, 78).into(),
++            (258, 581).into(),
++            (Some(474), None, Some(207), Some(671)),
++        );
++        let moved = merge(first.loc, first.size, (Some(65), None, None, None));
++        let resized = merge(moved.loc, moved.size, (None, None, None, Some(381)));
++        assert_eq!(resized, Rectangle::new((65, 78).into(), (207, 381).into()));
++    }
++
++    #[test]
++    fn menu_and_submenu_keep_distinct_anchors() {
++        let area = Rectangle::new((0, 32).into(), (1707, 856).into());
++        for (x, y) in [(3, 78), (469, 78), (257, 280)] {
++            let rect = Rectangle::new((x, y).into(), (258, 581).into());
++            assert_eq!(fit(rect, area), rect.loc);
++        }
++    }
++
++    #[test]
++    fn constrain_without_resizing_or_panicking_on_small_workareas() {
++        let area = Rectangle::new((24, 32).into(), (1024, 700).into());
++        for (x, y, w, h, px, py) in [
++            (-10, 0, 240, 380, 24, 32),
++            (932, 510, 240, 380, 808, 352),
++            (2, 80, 1120, 760, 24, 32),
++        ] {
++            assert_eq!(
++                fit(Rectangle::new((x, y).into(), (w, h).into()), area),
++                Point::new(px, py)
++            );
++        }
++    }
++}

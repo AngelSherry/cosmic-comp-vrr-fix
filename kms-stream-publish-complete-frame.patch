@@ -1,0 +1,76 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-only
++
++mod capture_sync;
+ 
+ use crate::{
+     backend::render::{
+@@ -1345,7 +1347,13 @@
+                     None
+                 };
+ 
+-                if frame_result.needs_sync()
++                // KMS IN_FENCE orders presentation, but an external KMS reader
++                // does not receive that fence with drmModeGetFB2's DMA-BUF.
++                // In the local streaming session, publish only a completed
++                // primary buffer. Keep the normal explicit-fence fast path on
++                // all other outputs and outside streaming.
++                if (frame_result.needs_sync()
++                    || capture_sync::requires_complete_frame(&self.output.name()))
+                     && let PrimaryPlaneElement::Swapchain(elem) = &frame_result.primary_element
+                 {
+                     elem.sync.wait()?;
+--- /dev/null
++++ b/src/backend/kms/surface/capture_sync.rs
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Local KMS-capture compatibility policy. This does not alter scanout flags,
++// blur, damage tracking, output configuration, or input coordinates.
++use std::{path::Path, sync::LazyLock};
++
++static RUNTIME_DIR: LazyLock<Option<std::path::PathBuf>> =
++    LazyLock::new(|| std::env::var_os("XDG_RUNTIME_DIR").map(Into::into));
++
++pub(super) fn requires_complete_frame(output: &str) -> bool {
++    RUNTIME_DIR
++        .as_deref()
++        .is_some_and(|runtime| enabled(output, runtime))
++}
++
++fn enabled(output: &str, runtime: &Path) -> bool {
++    output == "HDMI-A-1"
++        && runtime.join("cosmic-stream-session.token").is_file()
++        && !runtime.join("cosmic-kms-publish-wait.disabled").exists()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn limited_to_stream_output_and_reversible_without_restart() {
++        let dir = std::env::temp_dir().join(format!(
++            "cosmic-capture-policy-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
++        ));
++        std::fs::create_dir(&dir).unwrap();
++        let token = dir.join("cosmic-stream-session.token");
++        let disabled = dir.join("cosmic-kms-publish-wait.disabled");
++        assert!(!enabled("HDMI-A-1", &dir));
++        std::fs::write(&token, "test").unwrap();
++        assert!(enabled("HDMI-A-1", &dir));
++        assert!(!enabled("eDP-1", &dir));
++        assert!(!enabled("DP-1", &dir));
++        std::fs::write(&disabled, "").unwrap();
++        assert!(!enabled("HDMI-A-1", &dir));
++        std::fs::remove_file(&disabled).unwrap();
++        assert!(enabled("HDMI-A-1", &dir));
++        std::fs::remove_file(&token).unwrap();
++        assert!(!enabled("HDMI-A-1", &dir));
++        std::fs::remove_dir(dir).unwrap();
++    }
++}

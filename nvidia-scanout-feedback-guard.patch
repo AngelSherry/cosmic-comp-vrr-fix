@@ -1,0 +1,70 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ mod capture_sync;
++mod scanout_feedback;
+ 
+ use crate::{
+     backend::render::{
+@@ -298,10 +299,12 @@
+                     }
+                     state.common.update_primary_output(&output_clone, &states);
+                     let kms = state.backend.kms();
+-                    let surface = &mut kms
+-                        .drm_devices
+-                        .get_mut(&dev_node)
+-                        .unwrap()
++                    use smithay::reexports::drm::Device as _;
++                    let device = kms.drm_devices.get_mut(&dev_node).unwrap();
++                    let target_driver = device.drm.device().device_fd().get_driver()
++                        .map(|driver| driver.name().as_encoded_bytes().to_vec())
++                        .unwrap_or_default();
++                    let surface = &mut device
+                         .inner
+                         .surfaces
+                         .get_mut(&crtc)
+@@ -326,6 +329,7 @@
+                                 let feedback = get_surface_dmabuf_feedback(
+                                     source_node,
+                                     target_node,
++                                    &target_driver,
+                                     render_formats,
+                                     target_formats,
+                                     surface.primary_plane_formats.clone(),
+@@ -1583,6 +1587,7 @@
+ fn get_surface_dmabuf_feedback(
+     render_node: DrmNode,
+     target_node: DrmNode,
++    target_driver: &[u8],
+     render_formats: FormatSet,
+     target_formats: FormatSet,
+     primary_plane_formats: FormatSet,
+@@ -1594,11 +1599,13 @@
+ 
+     let primary_plane_formats = primary_plane_formats
+         .intersection(&render_formats)
++        .filter(|format| scanout_feedback::allow_scanout_modifier(target_driver, format.modifier.into()))
+         .cloned()
+         .collect::<FormatSet>();
+     let overlay_plane_formats = overlay_plane_formats.map(|formats| {
+         formats
+             .intersection(&render_formats)
++            .filter(|format| scanout_feedback::allow_scanout_modifier(target_driver, format.modifier.into()))
+             .cloned()
+             .collect::<FormatSet>()
+     });
+--- /dev/null
++++ b/src/backend/kms/surface/scanout_feedback.rs
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// NVIDIA fullscreen WSI on the affected driver reallocates after receiving a
++// LINEAR/implicit scanout preference. The exported buffer then samples as
++// horizontal stripes, including in an independent EGL importer. Keep those
++// formats available for composition, but do not prefer them for scanout.
++// Explicit tiled modifiers and other drivers are unchanged.
++pub(super) fn allow_scanout_modifier(driver: &[u8], modifier: u64) -> bool {
++    !matches!(driver, b"nvidia" | b"nvidia-drm")
++        || !matches!(modifier, 0 | 0x00ff_ffff_ffff_ffff)
++}

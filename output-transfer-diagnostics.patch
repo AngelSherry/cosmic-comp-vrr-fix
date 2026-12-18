@@ -1,0 +1,25 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -1030,6 +1030,10 @@
+             &self.shell.read(),
+         );
+ 
++        smithay::backend::renderer::multigpu::transfer_diagnostics::record(
++            "output_attempt", render_node.dev_id(), self.target_node.dev_id(),
++            self.output.current_mode().map_or((0,0), |m| (m.size.w,m.size.h)), || 0);
++
+         // Acquiring a renderer can fail transiently when the underlying DRM
+         // device is lost (e.g. after a GPU reset).
+         let mut renderer = if render_node != self.target_node {
+@@ -1367,6 +1371,11 @@
+                 match compositor.queue_frame(feedback) {
+                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
+                         self.timings.submitted_for_presentation(&self.clock);
++                        smithay::backend::renderer::multigpu::transfer_diagnostics::record(
++                            if x.is_ok() { "output_queued" } else { "output_empty" },
++                            render_node.dev_id(), self.target_node.dev_id(),
++                            self.output.current_mode().map_or((0,0), |m| (m.size.w,m.size.h)), || 0);
++
+ 
+                         // Update `state` after `queue_frame`, before any early return from errors
+                         if x.is_ok() {

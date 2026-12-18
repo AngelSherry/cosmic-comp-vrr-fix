@@ -1,0 +1,74 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -80,6 +80,7 @@
+ #[cfg(all(feature = "backend_gbm", feature = "backend_egl", feature = "renderer_gl"))]
+ pub mod gbm;
+ mod memory_layout;
++mod copy_damage;
+ 
+ /// Tracks available gpus from a given [`GraphicsApi`]
+ #[derive(Debug)]
+@@ -1604,9 +1605,15 @@
+             if let Some(target) = self.target.as_mut() {
+                 if let Some(texture) = target.texture.as_ref() {
+                     // try gpu copy
+-                    let damage = damage
+-                        .iter()
+-                        .map(|rect| rect.to_logical(1, Transform::Normal, &buffer_size).to_physical(1))
++                    // Native draws and overlapping layers may report the same
++                    // pixels repeatedly. This is a copy, not another scene draw:
++                    // preserve the exact union while sampling each pixel once.
++                    let damage = copy_damage::disjoint_regions(
++                        (buffer_size.w, buffer_size.h),
++                        damage.iter().map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h)),
++                    ).into_iter()
++                        .map(|(x, y, w, h)| Rectangle::<i32, BufferCoords>::new((x, y).into(), (w, h).into())
++                            .to_logical(1, Transform::Normal, &buffer_size).to_physical(1))
+                         .collect::<Vec<_>>();
+                     let mut frame = target
+                         .device
+--- /dev/null
++++ b/src/backend/renderer/multigpu/copy_damage.rs
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++//! Exact, bounded union for copies: transfer each damaged destination pixel once.
++type Rect = (i32, i32, i32, i32);
++
++pub(super) fn disjoint_regions(size: (i32, i32), input: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
++    let (width, height) = size;
++    if width <= 0 || height <= 0 { return Vec::new(); }
++    let mut clipped = Vec::new();
++    for (x, y, w, h) in input {
++        if w <= 0 || h <= 0 { continue; }
++        let l = i64::from(x).max(0);
++        let t = i64::from(y).max(0);
++        let r = (i64::from(x) + i64::from(w)).min(i64::from(width));
++        let b = (i64::from(y) + i64::from(h)).min(i64::from(height));
++        if l >= r || t >= b { continue; }
++        let rect = (l as i32, t as i32, (r-l) as i32, (b-t) as i32);
++        if rect == (0, 0, width, height) { return vec![rect]; }
++        clipped.push(rect);
++    }
++    // Larger areas first avoids fragmenting a full background into panel tiles.
++    clipped.sort_unstable_by_key(|r| std::cmp::Reverse(i64::from(r.2)*i64::from(r.3)));
++    let mut union = Vec::<Rect>::new();
++    for rect in clipped {
++        let mut pending = vec![rect];
++        for &(bx, by, bw, bh) in &union {
++            let mut remaining = Vec::new();
++            for (ax, ay, aw, ah) in pending {
++                let l = ax.max(bx); let t = ay.max(by);
++                let r = (ax+aw).min(bx+bw); let b = (ay+ah).min(by+bh);
++                if l >= r || t >= b { remaining.push((ax,ay,aw,ah)); continue; }
++                for piece in [(ax,ay,aw,t-ay),(ax,b,aw,ay+ah-b),
++                              (ax,t,l-ax,b-t),(r,t,ax+aw-r,b-t)] {
++                    if piece.2 > 0 && piece.3 > 0 { remaining.push(piece); }
++                }
++            }
++            pending = remaining;
++            if pending.is_empty() { break; }
++        }
++        union.extend(pending);
++    }
++    union
++}

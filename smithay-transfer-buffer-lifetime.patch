@@ -1,0 +1,119 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -85,7 +85,7 @@
+ pub struct GpuManager<A: GraphicsApi> {
+     api: A,
+     devices: Vec<A::Device>,
+-    dmabuf_cache: HashMap<(DrmNode, DrmNode), Option<(bool, Dmabuf)>>,
++    dmabuf_cache: HashMap<(DrmNode, DrmNode), Option<(bool, Dmabuf, sync::SyncPoint)>>,
+     span: tracing::Span,
+ }
+ 
+@@ -954,7 +954,7 @@
+ 
+ struct TargetData<'target, T: GraphicsApi> {
+     device: &'target mut T::Device,
+-    cached_buffer: &'target mut Option<(bool, Dmabuf)>,
++    cached_buffer: &'target mut Option<(bool, Dmabuf, sync::SyncPoint)>,
+     format: Fourcc,
+ }
+ 
+@@ -963,6 +963,8 @@
+     framebuffer: &'frame mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'buffer>,
+     texture: Option<<<T::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>,
+     format: Fourcc,
++    // Completion of the target GPU's read of the shared transfer buffer.
++    last_read: &'frame mut sync::SyncPoint,
+ }
+ 
+ impl<'frame, 'buffer, R: GraphicsApi + 'frame, T: GraphicsApi> fmt::Debug
+@@ -1231,7 +1233,18 @@
+         let target_state = if let Some(target) = self.target.as_mut() {
+             let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
+ 
+-            if let Some((_, dmabuf)) = &target.cached_buffer {
++            // This buffer is shared with the target GPU, not owned by its
++            // scanout swapchain. A completed source render does not mean the
++            // target has finished reading it. Order reuse on the source queue
++            // after the previous target read, including when the renderer is
++            // obtained again from GpuManager for a different destination.
++            if let Some((_, _, last_read)) = &target.cached_buffer {
++                self.render
++                    .renderer_mut()
++                    .wait(last_read)
++                    .map_err(Error::Render)?;
++            }
++            if let Some((_, dmabuf, _)) = &target.cached_buffer {
+                 if dmabuf.size() != buffer_size || BufferTrait::format(dmabuf).code != target.format {
+                     *target.cached_buffer = None;
+                 }
+@@ -1240,7 +1253,7 @@
+             if target.cached_buffer.is_none() {
+                 match create_shared_dma_framebuffer::<R, T>(buffer_size, self.render, target) {
+                     Ok(dmabuf) => {
+-                        *target.cached_buffer = Some((true, dmabuf));
++                        *target.cached_buffer = Some((true, dmabuf, sync::SyncPoint::signaled()));
+                     }
+                     Err(err) => {
+                         warn!(
+@@ -1281,13 +1294,13 @@
+                             // drop everything
+                         }
+ 
+-                        *target.cached_buffer = Some((false, dmabuf));
++                        *target.cached_buffer = Some((false, dmabuf, sync::SyncPoint::signaled()));
+                     }
+                 }
+             };
+ 
+             // try to import on target node
+-            let (direct, dmabuf) = target.cached_buffer.as_mut().unwrap();
++            let (direct, dmabuf, last_read) = target.cached_buffer.as_mut().unwrap();
+             // TODO: We could cache that texture all the way back to the GpuManager in a HashMap<WeakDmabuf, Texture>.
+             let texture = (*direct)
+                 .then(|| {
+@@ -1300,7 +1313,7 @@
+                 .transpose()?;
+             let framebuffer = self.render.renderer_mut().bind(dmabuf).map_err(Error::Render)?;
+ 
+-            Some((&mut target.device, framebuffer, texture, target.format))
++            Some((&mut target.device, framebuffer, texture, target.format, last_read))
+         } else {
+             None
+         };
+@@ -1325,10 +1338,11 @@
+                     .map_err(Error::Render)?
+             }
+             MultiFramebufferInternal::Target(target_framebuffer) => {
+-                let (target_device, render_framebuffer, texture, format) = target_state.unwrap();
++                let (target_device, render_framebuffer, texture, format, last_read) = target_state.unwrap();
+                 target = Some(TargetFrameData {
+                     device: target_device,
+                     framebuffer: target_framebuffer,
++                    last_read,
+                     texture,
+                     format,
+                 });
+@@ -1511,7 +1525,13 @@
+ {
+     fn flush_frame(&mut self) -> Result<(), Error<R, T>> {
+         if self.target.is_some() {
+-            let _ = self.finish_internal()?;
++            let sync = self.finish_internal()?;
++            // flush_frame resumes writing the same transfer buffer without
++            // going through MultiRenderer::render's normal reuse barrier.
++            unsafe { &mut *self.render }
++                .renderer_mut()
++                .wait(&sync)
++                .map_err(Error::Render)?;
+             // now the frame is gone, lets use our unholy ptr till the end of this call:
+             // SAFETY:
+             // - The renderer will never be invalid because the lifetime of the frame must be shorter than the renderer.
+@@ -1593,6 +1613,7 @@
+                         )
+                         .map_err(Error::Target)?;
+                     let sync = frame.finish().map_err(Error::Target)?;
++                    *target.last_read = sync.clone();
+                     render
+                         .renderer_mut()
+                         .cleanup_texture_cache()

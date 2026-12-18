@@ -1,0 +1,88 @@
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -949,6 +949,9 @@
+     dst_transform: Transform,
+     size: Size<i32, Physical>,
+     damage: Vec<Rectangle<i32, Physical>>,
++    // Shadow copies are shared with their producer GPU. Retain the texture
++    // until this frame publishes the fence for its last read of that copy.
++    read_textures: Vec<MultiTexture>,
+     span: tracing::span::EnteredSpan,
+ }
+ 
+@@ -1387,6 +1390,7 @@
+             dst_transform,
+             size,
+             damage: Vec::new(),
++            read_textures: Vec::new(),
+             span,
+         })
+     }
+@@ -1574,7 +1578,11 @@
+     #[profiling::function]
+     fn finish_internal(&mut self) -> Result<sync::SyncPoint, Error<R, T>> {
+         if let Some(frame) = self.frame.take() {
++            let read_context = frame.context_id();
+             let sync = frame.finish().map_err(Error::Render)?;
++            for texture in self.read_textures.drain(..) {
++                texture.record_read::<R>(&read_context, &sync);
++            }
+ 
+             // now the frame is gone, lets use our unholy ptr till the end of this call:
+             // SAFETY:
+@@ -1919,6 +1927,20 @@
+             })
+     }
+ 
++    fn record_read<A: GraphicsApi + 'static>(
++        &self,
++        render_id: &ContextId<<<A::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>,
++        read_sync: &SyncPoint,
++    ) {
++        let mut tex = self.0.lock().unwrap();
++        if let Some(GpuSingleTexture::Dma { sync, .. }) = tex.textures.get_mut(&render_id.erased()) {
++            // needs_synchronization consumed the producer fence before the draw.
++            // The next producer must now wait for this consumer, not merely for
++            // its own previous write. dma_shadow_copy waits this fence on reuse.
++            *sync = Some(read_sync.clone());
++        }
++    }
++
+     fn reimport<A: GraphicsApi + 'static>(
+         &self,
+         renderer: &mut <A::Device as ApiDevice>::Renderer,
+@@ -2128,7 +2150,14 @@
+             .reimport::<R>(unsafe { (*self.render).renderer_mut() })
+             .map_err(Error::Render)?;
+ 
+-        if let Some(texture) = texture.get::<R>(&render_id) {
++        if let Some(native_texture) = texture.get::<R>(&render_id) {
++            if !self
++                .read_textures
++                .iter()
++                .any(|other| Arc::ptr_eq(&other.0, &texture.0))
++            {
++                self.read_textures.push(texture.clone());
++            }
+             self.damage.extend(damage.iter().copied().map(|mut rect| {
+                 rect.loc += dst.loc;
+                 rect
+@@ -2136,7 +2165,9 @@
+             self.frame
+                 .as_mut()
+                 .unwrap()
+-                .render_texture_from_to(&texture, src, dst, damage, opaque_regions, src_transform, alpha)
++                .render_texture_from_to(
++                    &native_texture, src, dst, damage, opaque_regions, src_transform, alpha,
++                )
+                 .map_err(Error::Render)
+         } else {
+             warn!(
+@@ -3593,6 +3624,7 @@
+             dst_transform,
+             size,
+             damage: Vec::new(),
++            read_textures: Vec::new(),
+             span,
+         })
+     }

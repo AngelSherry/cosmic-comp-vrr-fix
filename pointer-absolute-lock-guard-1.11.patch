@@ -1,0 +1,28 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index de0e6e85..39cfb7f3 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -777,6 +777,23 @@ impl State {
+                 if let Some(seat) = maybe_seat {
+                     self.common.idle_notifier_state.notify_activity(&seat);
+                     notify_cursor_activity(self, &seat, PointerEventKind::Motion);
++                    // Absolute devices must not move a pointer while a client owns an
++                    // active lock. The relative path already observes this constraint;
++                    // letting an absolute source bypass it breaks the lock contract.
++                    let ptr = seat.get_pointer().unwrap();
++                    let locked = ptr.current_focus().is_some_and(|target| {
++                        target.wl_surface().is_some_and(|surface| {
++                            with_pointer_constraint(&surface, &ptr, |constraint| {
++                                constraint.is_some_and(|constraint| {
++                                    constraint.is_active()
++                                        && matches!(&*constraint, PointerConstraint::Locked(_))
++                                })
++                            })
++                        })
++                    });
++                    if locked {
++                        return;
++                    }
+                     let (output, position) = if matches!(&backend_id, InputBackendId::Ei(_)) {
+                         // EI absolute coordinates are in the compositor's *global*
+                         // logical space: each advertised region carries its output's

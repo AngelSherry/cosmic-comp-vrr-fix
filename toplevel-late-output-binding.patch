@@ -1,0 +1,22 @@
+--- a/src/wayland/protocols/toplevel_info.rs
++++ b/src/wayland/protocols/toplevel_info.rs
+@@ -549,8 +549,18 @@
+         false
+     };
+ 
++    // Output membership can be unchanged while a client binds a newly
++    // advertised wl_output after hotplug. Do not commit an empty client-output
++    // cache forever merely because the compositor-side Output was seen first.
+     let outputs_changed = state.outputs != handle_state.outputs
+-        || handle_state.wl_outputs.iter().any(|o| !o.is_alive());
++        || handle_state.wl_outputs.iter().any(|o| !o.is_alive())
++        || dh.get_client(instance.id()).is_ok_and(|client| {
++            state.outputs.iter().any(|output| {
++                output
++                    .client_outputs(&client)
++                    .any(|wl_output| !handle_state.wl_outputs.contains(&wl_output))
++            })
++        });
+ 
+     let workspaces_changed = state.workspaces != handle_state.workspaces;
+ 

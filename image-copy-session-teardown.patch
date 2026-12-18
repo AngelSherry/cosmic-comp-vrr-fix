@@ -1,0 +1,74 @@
+--- a/src/wayland/handlers/image_copy_capture/user_data.rs
++++ b/src/wayland/handlers/image_copy_capture/user_data.rs
+@@ -70,12 +70,11 @@
+     }
+ 
+     fn remove_session(&mut self, session: &SessionRef) {
+-        self.user_data()
+-            .get::<ImageCopySessionsData>()
+-            .unwrap()
+-            .borrow_mut()
+-            .sessions
+-            .retain(|s| s != session);
++        // Rejected capture sessions are destroyed without ever being registered.
++        // Teardown must also be safe when this source has no capture data.
++        if let Some(sessions) = self.user_data().get::<ImageCopySessionsData>() {
++            sessions.borrow_mut().sessions.retain(|s| s != session);
++        }
+     }
+ 
+     fn sessions(&self) -> Vec<SessionRef> {
+@@ -103,12 +102,11 @@
+     }
+ 
+     fn remove_cursor_session(&mut self, session: &CursorSessionRef) {
+-        self.user_data()
+-            .get::<ImageCopySessionsData>()
+-            .unwrap()
+-            .borrow_mut()
+-            .cursor_sessions
+-            .retain(|s| s != session);
++        // Rejected capture sessions are destroyed without ever being registered.
++        // Teardown must also be safe when this source has no capture data.
++        if let Some(sessions) = self.user_data().get::<ImageCopySessionsData>() {
++            sessions.borrow_mut().cursor_sessions.retain(|s| s != session);
++        }
+     }
+ 
+     fn cursor_sessions(&self) -> Vec<CursorSessionRef> {
+@@ -194,12 +192,11 @@
+     }
+ 
+     fn remove_session(&mut self, session: &SessionRef) {
+-        self.user_data()
+-            .get::<ImageCopySessionsData>()
+-            .unwrap()
+-            .borrow_mut()
+-            .sessions
+-            .retain(|s| s != session);
++        // Rejected capture sessions are destroyed without ever being registered.
++        // Teardown must also be safe when this source has no capture data.
++        if let Some(sessions) = self.user_data().get::<ImageCopySessionsData>() {
++            sessions.borrow_mut().sessions.retain(|s| s != session);
++        }
+     }
+     fn sessions(&self) -> Vec<SessionRef> {
+         self.user_data()
+@@ -226,12 +223,11 @@
+     }
+ 
+     fn remove_cursor_session(&mut self, session: &CursorSessionRef) {
+-        self.user_data()
+-            .get::<ImageCopySessionsData>()
+-            .unwrap()
+-            .borrow_mut()
+-            .cursor_sessions
+-            .retain(|s| s != session);
++        // Rejected capture sessions are destroyed without ever being registered.
++        // Teardown must also be safe when this source has no capture data.
++        if let Some(sessions) = self.user_data().get::<ImageCopySessionsData>() {
++            sessions.borrow_mut().cursor_sessions.retain(|s| s != session);
++        }
+     }
+ 
+     fn cursor_sessions(&self) -> Vec<CursorSessionRef> {

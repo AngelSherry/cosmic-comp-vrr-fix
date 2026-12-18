@@ -1,0 +1,22 @@
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -1845,6 +1845,19 @@
+             },
+             _ => {} // Note: The only target missing is `Surface` and handled above
+         }
++        // Read-buffer selection belongs to the source framebuffer. CPU readback
++        // (copy_framebuffer) leaves it at NONE, which makes a later color blit
++        // silently copy nothing even though the framebuffer is complete. Blur
++        // capture then caches its cleared texture instead of the backdrop.
++        // Select the color source explicitly; rebinding an FBO does not reset it.
++        unsafe {
++            self.gl.ReadBuffer(if matches!(src_target.0, GlesTargetInternal::Surface { .. }) {
++                ffi::BACK
++            } else {
++                ffi::COLOR_ATTACHMENT0
++            });
++        }
++
+         match &dst_target.0 {
+             GlesTargetInternal::Image { buf, .. } => unsafe {
+                 self.gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, buf.0.fbo)

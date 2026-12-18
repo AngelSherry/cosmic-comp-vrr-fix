@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+"""Isolated, bounded tracefs recorder; never issues DRM ioctls or VT operations."""
+import os,json,time,signal,select,re,collections,sys
+from pathlib import Path
+ROOT=Path('/sys/kernel/tracing'); INSTANCE=ROOT/'instances/cosmic_master_watch'
+STATE=Path('/var/lib/cosmic-drm-master-trace'); GROUP='cosmic_master_watch'
+PROBES={'set_enter':'p:{g}/set_enter drm_setmaster_ioctl dev=$arg1:x64 file=$arg3:x64',
+'set_return':'r:{g}/set_return drm_setmaster_ioctl ret=$retval:s32',
+'drop_enter':'p:{g}/drop_enter drm_dropmaster_ioctl dev=$arg1:x64 file=$arg3:x64',
+'drop_return':'r:{g}/drop_return drm_dropmaster_ioctl ret=$retval:s32',
+'release':'p:{g}/release drm_master_release file=$arg1:x64'}
+def write(p,s):p.write_text(s+'\n')
+def dynamic(s):
+ fd=os.open(ROOT/'kprobe_events',os.O_WRONLY)
+ try:os.write(fd,(s+'\n').encode())
+ finally:os.close(fd)
+def cleanup():
+ errors=[]
+ if INSTANCE.exists():
+  for p,s in [(INSTANCE/'tracing_on','0'),(INSTANCE/'events/enable','0')]:
+   try:write(p,s)
+   except OSError as e:errors.append(str(e))
+  try:INSTANCE.rmdir()
+  except OSError as e:errors.append(str(e))
+ for name in PROBES:
+  if (ROOT/'events'/GROUP/name).exists():
+   try:dynamic('-:'+GROUP+'/'+name)
+   except OSError as e:errors.append(str(e))
+ return errors
+
+def atomic(path,data):
+ raw=json.dumps(data,ensure_ascii=False).encode()
+ if len(raw)>131072:raise RuntimeError('record too large')
+ tmp=path.with_suffix('.tmp');fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'wb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+ os.replace(tmp,path)
+ dfd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+ try:os.fsync(dfd)
+ finally:os.close(dfd)
+
+def main():
+ if os.geteuid()!=0:raise RuntimeError('root required')
+ STATE.mkdir(mode=0o700,exist_ok=True)
+ if '--cleanup' in sys.argv:
+  e=cleanup();atomic(STATE/'cleanup.json',{'time':time.time(),'errors':e,'instance_removed':not INSTANCE.exists()});return
+ if INSTANCE.exists() or (ROOT/'events'/GROUP).exists():raise RuntimeError('Existing own trace namespace: inspect/cleanup before restart')
+ rows=collections.deque(maxlen=128);started=time.time();stop=False;fd=None;total=0
+ def halt(*args):
+  nonlocal stop
+  stop=True
+ signal.signal(signal.SIGTERM,halt);signal.signal(signal.SIGINT,halt)
+ def save(status):
+  atomic(STATE/'current.json',{'status':status,'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'started':started,'updated':time.time(),'total_lines':total,'retained_lines':len(rows),'events':list(rows),'max_file_bytes':131072,'expiry':started+604800})
+ if (STATE/'current.json').exists():(STATE/'current.json').replace(STATE/'previous.json')
+ try:
+  INSTANCE.mkdir();write(INSTANCE/'tracing_on','0');write(INSTANCE/'buffer_size_kb','64');write(INSTANCE/'trace_clock','boot')
+  for name,s in PROBES.items():
+   dynamic(s.format(g=GROUP));write(INSTANCE/'events'/GROUP/name/'enable','1')
+  p=INSTANCE/'events/syscalls/sys_enter_ioctl';write(p/'filter','cmd == 0x641e || cmd == 0x641f');write(p/'enable','1')
+  fd=os.open(INSTANCE/'trace_pipe',os.O_RDONLY|os.O_NONBLOCK)
+  write(INSTANCE/'tracing_on','1');save('armed');pending=b''
+  while not stop and time.time()-started<604800:
+   if not select.select([fd],[],[],1)[0]:continue
+   data=os.read(fd,65536)
+   pending+=data
+   lines=pending.split(b'\n');pending=lines.pop()[-4096:]
+   for line in lines:
+    text=line.decode(errors='replace')[:640];event={'observed_utc':time.time(),'trace':text}
+    # fd symlink lookup is best effort: preserve raw syscall even if process exits.
+    match=re.search(r'-(\d+)\s+\[.*(?:sys_enter_ioctl:|sys_ioctl\().*fd: (0x[0-9a-f]+|[0-9]+)',text)
+    if match:
+     try:
+      path=os.readlink(f'/proc/{match[1]}/fd/{int(match[2],0)}')
+      event['device']=path if path.startswith('/dev/dri/') else '(non-DRM or test fd)'
+     except OSError:event['device']='unavailable'
+    rows.append(event);total+=1
+   save('armed')
+  save('stopped')
+ finally:
+  if fd is not None:os.close(fd)
+  errors=cleanup();atomic(STATE/'cleanup.json',{'time':time.time(),'errors':errors,'instance_removed':not INSTANCE.exists()})
+if __name__=='__main__':main()

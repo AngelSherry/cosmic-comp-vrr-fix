@@ -1,0 +1,229 @@
+diff --git a/src/wayland/handlers/xdg_shell/mod.rs b/src/wayland/handlers/xdg_shell/mod.rs
+index be7084dd..2c1930c1 100644
+--- a/src/wayland/handlers/xdg_shell/mod.rs
++++ b/src/wayland/handlers/xdg_shell/mod.rs
+@@ -20,9 +20,10 @@ use smithay::{
+         wayland_protocols::xdg::shell::server::xdg_toplevel,
+         wayland_server::protocol::{wl_output::WlOutput, wl_seat::WlSeat},
+     },
+-    utils::{Logical, Point, Serial},
++    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+     wayland::{
+         compositor::with_states,
++        input_method::InputMethodKeyboardGrab,
+         seat::WaylandFocus,
+         shell::xdg::{
+             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+@@ -115,14 +116,123 @@ impl XdgShellHandler for State {
+             let ret = self.common.popups.grab_popup(target, kind, &seat, serial);
+             match ret {
+                 Ok(mut grab) => {
+-                    if let Some(keyboard) = seat.get_keyboard() {
+-                        if keyboard.is_grabbed()
+-                            && !(keyboard.has_grab(serial)
+-                                || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+-                        {
+-                            grab.ungrab(PopupUngrabStrategy::All);
+-                            return;
++                    let keyboard = seat.get_keyboard();
++                    let pointer = seat.get_pointer();
++                    let previous_serial = grab.previous_serial().unwrap_or_else(|| grab.serial());
++
++                    // Validate both input devices before replacing either grab.  Installing the
++                    // keyboard grab first and only then rejecting an unrelated pointer grab leaves
++                    // the seat with two different grab serials.  Every later popup is then rejected
++                    // immediately, which makes application menus appear permanently broken.
++                    let mut keyboard_conflict = keyboard.as_ref().is_some_and(|keyboard| {
++                        keyboard.is_grabbed()
++                            && !(keyboard.has_grab(serial) || keyboard.has_grab(previous_serial))
++                    });
++                    let mut pointer_conflict = pointer.as_ref().is_some_and(|pointer| {
++                        pointer.is_grabbed()
++                            && !(pointer.has_grab(serial) || pointer.has_grab(previous_serial))
++                    });
++
++                    // A destroyed or superseded popup can occasionally leave Smithay's concrete
++                    // popup grabs alive under an old serial.  Rejecting every replacement then
++                    // wedges that seat permanently: Nemo and other applications can no longer
++                    // open any menu until they rebuild their popup hierarchy.  Recover only when
++                    // *all* conflicting grabs are known Popup{Pointer,Keyboard}Grab instances.
++                    // Never clear move/resize, DnD, lock-screen, compositor-menu, or other grabs.
++                    let popup_keyboard_conflict = keyboard_conflict
++                        && keyboard.as_ref().is_some_and(|keyboard| {
++                            keyboard
++                                .with_grab(|_, grab| grab.is::<PopupKeyboardGrab<State>>())
++                                .unwrap_or(false)
++                        });
++                    // An input method is allowed to own the keyboard while an application opens
++                    // an xdg_popup.  Replacing this grab would disconnect the input method from
++                    // future key events, while rejecting it prevents every application menu from
++                    // opening during composition.  Keep it installed; its set_focus implementation
++                    // forwards focus changes and the popup pointer grab still enforces the xdg-shell
++                    // popup lifetime and owner-events semantics.
++                    let input_method_keyboard_grab = keyboard.as_ref().is_some_and(|keyboard| {
++                        keyboard
++                            .with_grab(|_, grab| grab.is::<InputMethodKeyboardGrab>())
++                            .unwrap_or(false)
++                    });
++                    let popup_pointer_conflict = pointer_conflict
++                        && pointer.as_ref().is_some_and(|pointer| {
++                            pointer
++                                .with_grab(|_, grab| grab.is::<PopupPointerGrab<State>>())
++                                .unwrap_or(false)
++                        });
++                    let recoverable_popup_conflicts = (!keyboard_conflict
++                        || popup_keyboard_conflict
++                        || input_method_keyboard_grab)
++                        && (!pointer_conflict || popup_pointer_conflict);
++
++                    if (popup_keyboard_conflict || popup_pointer_conflict)
++                        && recoverable_popup_conflicts
++                    {
++                        tracing::warn!(
++                            keyboard_conflict,
++                            pointer_conflict,
++                            ?serial,
++                            ?previous_serial,
++                            "Replacing stale popup seat grabs before installing a new popup"
++                        );
++
++                        // Unset the pointer first: PopupPointerGrab also releases a matching
++                        // keyboard grab when possible.  Re-check both devices afterwards, then
++                        // explicitly clear any concrete stale keyboard grab that remains.
++                        if pointer_conflict && let Some(pointer) = pointer.as_ref() {
++                            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+                         }
++
++                        pointer_conflict = pointer.as_ref().is_some_and(|pointer| {
++                            pointer.is_grabbed()
++                                && !(pointer.has_grab(serial) || pointer.has_grab(previous_serial))
++                        });
++                        keyboard_conflict = keyboard.as_ref().is_some_and(|keyboard| {
++                            keyboard.is_grabbed()
++                                && !(keyboard.has_grab(serial)
++                                    || keyboard.has_grab(previous_serial))
++                        });
++
++                        let stale_popup_keyboard = keyboard_conflict
++                            && !pointer_conflict
++                            && keyboard.as_ref().is_some_and(|keyboard| {
++                                keyboard
++                                    .with_grab(|_, grab| grab.is::<PopupKeyboardGrab<State>>())
++                                    .unwrap_or(false)
++                            });
++                        if stale_popup_keyboard && let Some(keyboard) = keyboard.as_ref() {
++                            keyboard.unset_grab(self);
++                            keyboard_conflict = false;
++                        }
++                    }
++
++                    // Re-check the type because clearing a stale pointer grab above can also clear
++                    // its matching popup keyboard grab.  Only the input-method grab may coexist;
++                    // all other unrelated keyboard grabs remain blocking.
++                    let input_method_keyboard_grab = keyboard.as_ref().is_some_and(|keyboard| {
++                        keyboard
++                            .with_grab(|_, grab| grab.is::<InputMethodKeyboardGrab>())
++                            .unwrap_or(false)
++                    });
++                    let blocking_keyboard_conflict =
++                        keyboard_conflict && !input_method_keyboard_grab;
++
++                    if blocking_keyboard_conflict || pointer_conflict {
++                        tracing::warn!(
++                            keyboard_conflict,
++                            input_method_keyboard_grab,
++                            pointer_conflict,
++                            ?serial,
++                            ?previous_serial,
++                            "Rejecting popup without partially replacing the seat grabs"
++                        );
++                        grab.ungrab(PopupUngrabStrategy::All);
++                        return;
++                    }
++
++                    if let Some(keyboard) = keyboard {
+                         Shell::set_focus(
+                             self,
+                             grab.current_grab().as_ref(),
+@@ -130,19 +240,12 @@ impl XdgShellHandler for State {
+                             Some(serial),
+                             false,
+                         );
+-                        keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
++                        if !input_method_keyboard_grab {
++                            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
++                        }
+                     }
+ 
+-                    if let Some(pointer) = seat.get_pointer() {
+-                        if pointer.is_grabbed()
+-                            && !(pointer.has_grab(serial)
+-                                || pointer.has_grab(
+-                                    grab.previous_serial().unwrap_or_else(|| grab.serial()),
+-                                ))
+-                        {
+-                            grab.ungrab(PopupUngrabStrategy::All);
+-                            return;
+-                        }
++                    if let Some(pointer) = pointer {
+                         pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+                     }
+ 
+@@ -405,6 +508,57 @@ impl XdgShellHandler for State {
+         }
+     }
+ 
++    fn popup_destroyed(&mut self, _surface: PopupSurface) {
++        // PopupGrab::has_ended() relies on PopupManager having removed dead popup
++        // resources from the shared grab.  Do that synchronously: a toolkit may destroy one
++        // menu and create its sibling in the same dispatch cycle when the pointer crosses a
++        // menu-bar item, long before the compositor's periodic cleanup runs.
++        self.common.popups.cleanup();
++
++        let seats = self
++            .common
++            .shell
++            .read()
++            .seats
++            .iter()
++            .cloned()
++            .collect::<Vec<_>>();
++
++        for seat in seats {
++            let Some(data) = seat.user_data().get::<PopupGrabData>() else {
++                continue;
++            };
++            let Some(grab) = data.take() else {
++                continue;
++            };
++
++            if !grab.has_ended() {
++                // A nested popup may have been destroyed while its parent remains active.
++                data.set(Some(grab));
++                continue;
++            }
++
++            let previous_serial = grab.previous_serial().unwrap_or_else(|| grab.serial());
++            let keyboard_matches = seat.get_keyboard().is_some_and(|keyboard| {
++                keyboard.has_grab(grab.serial()) || keyboard.has_grab(previous_serial)
++            });
++            let pointer_matches = seat.get_pointer().is_some_and(|pointer| {
++                pointer.has_grab(grab.serial()) || pointer.has_grab(previous_serial)
++            });
++
++            // Unsetting PopupPointerGrab also releases its matching keyboard grab.  If the
++            // pointer has already moved on to another grab, only remove a matching stale
++            // keyboard grab so unrelated compositor/client operations remain untouched.
++            if pointer_matches {
++                seat.get_pointer()
++                    .unwrap()
++                    .unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
++            } else if keyboard_matches {
++                seat.get_keyboard().unwrap().unset_grab(self);
++            }
++        }
++    }
++
+     fn show_window_menu(
+         &mut self,
+         surface: ToplevelSurface,

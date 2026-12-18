@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""Small durable sleep breadcrumbs; no device writes, D-Bus, or recovery actions."""
+import argparse,datetime,fcntl,json,os,pathlib,time
+P=pathlib.Path
+ROOT=P('/var/lib/cosmic-sleep-record')
+CAP=32768
+LOCK=P('/run/cosmic-sleep-record.lock')
+
+def read(path,limit=2048):
+    try:
+        with open(path,'r',errors='replace') as f:return f.read(limit).strip()
+    except OSError as e:return 'unavailable: '+str(e)[:160]
+
+def stamp():
+    return {'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'boottime_ns':time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+            'boot_id':read('/proc/sys/kernel/random/boot_id',64)}
+
+def snapshot():
+    cards={}
+    for p in sorted(P('/sys/class/drm').glob('card[0-9]*')):
+        if not p.name[4:].isdigit():continue
+        if len(cards)>=8:break
+        rows=read('/sys/kernel/debug/dri/'+p.name[4:]+'/clients',8192).splitlines()
+        cards[p.name]={'vendor':read(p/'device/vendor',32),
+                      'clients':[s[:240] for s in rows if 'master' in s or 'logind' in s or 'cosmic-comp' in s][:12]}
+    outputs={p.parent.name:read(p,32) for p in sorted(P('/sys/class/drm').glob('card*-*/status'))[:16]}
+    return {'kernel':os.uname().release,'nvidia_version':read('/sys/module/nvidia/version',64),
+            'mem_sleep':read('/sys/power/mem_sleep',128),'vt':read('/sys/class/tty/tty0/active',32),
+            'cards':cards,'connectors':outputs}
+
+def durable(path,data):
+    raw=(json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode()
+    if len(raw)>CAP:raise ValueError('record exceeds 32 KiB cap')
+    tmp=path.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as f:
+        f.write(raw);f.flush();os.fsync(f.fileno())
+    os.replace(tmp,path)
+    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def load(path):
+    if path.stat().st_size>CAP:raise ValueError('oversized existing record')
+    return json.loads(path.read_text())
+
+def run(phase,operation='suspend'):
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with open(LOCK,'w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        now=stamp()
+        if phase=='boot':
+            for p in sorted(ROOT.glob('sleep-*.json'))[-5:]:
+                j=load(p)
+                if j['pre']['boot_id']!=now['boot_id'] and 'post' not in j and 'next_boot' not in j:
+                    j['next_boot']=now;j['status']='no-post-observed-before-next-boot'
+                    j['caution']='Missing post marker alone does not prove a kernel hang or its cause.'
+                    durable(p,j)
+            return
+        pointer=ROOT/'active.json'
+        if phase=='pre':
+            name='sleep-'+str(time.time_ns())+'.json'
+            j={'schema':1,'operation':operation,'status':'pre-recorded','pre':now,'before':snapshot()}
+            durable(ROOT/name,j)
+            # Persist pointer only after the pre-state itself is durable.
+            durable(pointer,{'file':name,'boot_id':now['boot_id'],'operation':operation})
+            for p in sorted(ROOT.glob('sleep-*.json'))[:-5]:p.unlink()
+            fd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        elif phase=='post':
+            if not pointer.exists():return
+            a=load(pointer);name=a.get('file','')
+            if not name.startswith('sleep-') or P(name).name!=name or not name.endswith('.json'):raise ValueError('invalid record name')
+            if a['boot_id']!=now['boot_id'] or a['operation']!=operation:return
+            path=ROOT/name;j=load(path)
+            j.update(post=now,after=snapshot(),status='post-hook-reached')
+            j['caution']='Post hook can also run after a failed sleep attempt; this is not desktop-health verification.'
+            durable(path,j)
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('phase',choices=['pre','post','boot']);p.add_argument('operation',nargs='?',default='suspend',choices=['suspend','hibernate','hybrid-sleep','suspend-then-hibernate'])
+    a=p.parse_args()
+    try:
+        if os.geteuid()!=0:raise PermissionError('root required')
+        run(a.phase,a.operation)
+    except Exception as e:print('cosmic-sleep-record: '+str(e)[:200],flush=True);raise SystemExit(1)

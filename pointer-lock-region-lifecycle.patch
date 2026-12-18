@@ -1,0 +1,76 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index fb1b328a..d98bcb9c 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -332,19 +332,32 @@ impl State {
+                     {
+                         with_pointer_constraint(&surface, &ptr, |constraint| match constraint {
+                             Some(constraint) if constraint.is_active() => {
+-                                // Constraint does not apply if not within region
+-                                if !constraint.region().is_none_or(|x| {
+-                                    x.contains(
+-                                        (ptr.current_location() - *surface_loc).to_i32_floor(),
+-                                    )
+-                                }) {
+-                                    return;
+-                                }
+                                 match &*constraint {
+                                     PointerConstraint::Locked(_locked) => {
++                                        // A lock region only determines where a lock may be
++                                        // activated. Once active, the virtual pointer must remain
++                                        // locked until the compositor explicitly deactivates the
++                                        // constraint. Rechecking the region here can silently turn
++                                        // an active lock into ordinary absolute motion without
++                                        // sending `unlocked`, causing XWayland games to hit the
++                                        // compositor's output edges while they still believe the
++                                        // pointer is locked.
+                                         pointer_locked = true;
+                                     }
+                                     PointerConstraint::Confined(confine) => {
++                                        // A confinement region, unlike a lock activation region,
++                                        // continues to bound absolute pointer motion.
++                                        if !active_constraint_region_applies(
++                                            false,
++                                            confine.region().map(|region| {
++                                                region.contains(
++                                                    (ptr.current_location() - *surface_loc)
++                                                        .to_i32_floor(),
++                                                )
++                                            }),
++                                        ) {
++                                            return;
++                                        }
+                                         pointer_confined = true;
+                                         confine_region = confine.region().cloned();
+                                     }
+@@ -2515,6 +2528,30 @@ impl State {
+     }
+ }
+ 
++fn active_constraint_region_applies(
++    is_locked: bool,
++    region_contains_pointer: Option<bool>,
++) -> bool {
++    is_locked || region_contains_pointer.unwrap_or(true)
++}
++
++#[cfg(test)]
++mod pointer_constraint_tests {
++    use super::active_constraint_region_applies;
++
++    #[test]
++    fn active_lock_does_not_stop_at_its_activation_region() {
++        assert!(active_constraint_region_applies(true, Some(false)));
++    }
++
++    #[test]
++    fn active_confinement_still_obeys_its_region() {
++        assert!(!active_constraint_region_applies(false, Some(false)));
++        assert!(active_constraint_region_applies(false, Some(true)));
++        assert!(active_constraint_region_applies(false, None));
++    }
++}
++
+ // Output and workspace sessions for the given output
+ fn cursor_sessions_for_output<'a>(
+     shell: &'a Shell,

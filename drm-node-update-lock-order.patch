@@ -1,0 +1,113 @@
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -741,7 +741,7 @@
+         for device in self.drm_devices.values_mut() {
+             if device.inner.egl.take().is_some() {
+                 self.api.as_mut().remove_node(&device.inner.render_node);
+-                device.inner.update_surface_nodes(&empty_devices, &[])?;
++                device.inner.update_surface_nodes(&empty_devices, &[], true)?;
+             }
+         }
+ 
+@@ -783,7 +783,7 @@
+                 .values_mut()
+                 .map(|d| &mut d.inner)
+                 .partition::<Vec<_>, _>(|d| d.render_node == node);
+-            device[0].update_surface_nodes(&used_devices, &others)?;
++            device[0].update_surface_nodes(&used_devices, &others, true)?;
+         }
+ 
+         Ok(())
+@@ -845,7 +845,10 @@
+                 .values_mut()
+                 .map(|d| &mut *d.inner)
+                 .partition::<Vec<_>, _>(|d| d.render_node == node);
+-            device[0].update_surface_nodes(&used_devices, &others)?;
++            // The DRM managers are write-locked here. A surface thread may
++            // be waiting for their read lock, so never wait for its reply.
++            // Node commands precede subsequent Resume/Render commands in its FIFO.
++            device[0].update_surface_nodes(&used_devices, &others, false)?;
+         }
+ 
+         Ok(())
+--- a/src/backend/kms/device.rs
++++ b/src/backend/kms/device.rs
+@@ -425,7 +425,7 @@
+                 .values_mut()
+                 .flat_map(|device| device.inner.surfaces.values_mut())
+             {
+-                surface.remove_node(device.inner.render_node);
++                surface.remove_node(device.inner.render_node, true);
+             }
+             let syncobj_guard =
+                 if is_primary && let Some(syncobj_state) = backend.syncobj_state.as_mut() {
+@@ -1142,6 +1142,7 @@
+         &mut self,
+         used_devices: &HashSet<DrmNode>,
+         others: &[&'b mut Self],
++        wait_for_completion: bool,
+     ) -> Result<()>
+     where
+         Self: 'b,
+@@ -1149,7 +1150,7 @@
+         for surface in self.surfaces.values_mut() {
+             let known_nodes = surface.known_nodes().clone();
+             for gone_device in known_nodes.difference(used_devices) {
+-                surface.remove_node(*gone_device);
++                surface.remove_node(*gone_device, wait_for_completion);
+             }
+             for new_device in used_devices.difference(&known_nodes) {
+                 let (render_node, egl, gbm) = if self.render_node == *new_device {
+@@ -1180,6 +1181,7 @@
+                         ContextPriority::High,
+                     )
+                     .context("Failed to create shared EGL context")?,
++                    wait_for_completion,
+                 );
+             }
+         }
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -362,7 +362,13 @@
+         self.active.load(Ordering::SeqCst)
+     }
+ 
+-    pub fn add_node(&mut self, node: DrmNode, gbm: GbmAllocator<DrmDeviceFd>, egl: EGLContext) {
++    pub fn add_node(
++        &mut self,
++        node: DrmNode,
++        gbm: GbmAllocator<DrmDeviceFd>,
++        egl: EGLContext,
++        wait_for_completion: bool,
++    ) {
+         self.known_nodes.insert(node);
+         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+         let _ = self.thread_command.send(ThreadCommand::NodeAdded {
+@@ -371,10 +377,12 @@
+             egl,
+             sync: tx,
+         });
+-        let _ = rx.recv();
+-    }
+-
+-    pub fn remove_node(&mut self, node: DrmNode) {
++        if wait_for_completion {
++            let _ = rx.recv();
++        }
++    }
++
++    pub fn remove_node(&mut self, node: DrmNode, wait_for_completion: bool) {
+         self.known_nodes.remove(&node);
+         self.feedback.remove(&node);
+         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+@@ -383,7 +391,9 @@
+             .send(ThreadCommand::NodeRemoved { node, sync: tx });
+         // Block so we can be sure the file descriptor is closed
+         // (which is relevant for the udev device_removed callback).
+-        let _ = rx.recv();
++        if wait_for_completion {
++            let _ = rx.recv();
++        }
+     }
+ 
+     pub fn on_vblank(&self, metadata: Option<DrmEventMetadata>) {

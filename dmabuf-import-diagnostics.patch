@@ -1,0 +1,28 @@
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -707,6 +707,25 @@
+                 .context("Dmabuf cannot be imported on any gpu")?;
+         }
+ 
++        // Opt-in, bounded metadata only: diagnose real client imports without
++        // logging pixels/titles or changing sampling policy. No effect unarmed.
++        static DIAGNOSTIC_MARKER: std::sync::LazyLock<Option<std::path::PathBuf>> =
++            std::sync::LazyLock::new(|| std::env::var_os("XDG_RUNTIME_DIR")
++                .map(|dir| std::path::PathBuf::from(dir).join("cosmic-dmabuf-diagnostics.enabled")));
++        static IMPORT_DIAGNOSTIC_COUNT: std::sync::atomic::AtomicUsize =
++            std::sync::atomic::AtomicUsize::new(0);
++        if DIAGNOSTIC_MARKER.as_ref().is_some_and(|p| p.is_file()) {
++            let index = IMPORT_DIAGNOSTIC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if index < 256 {
++                warn!(index, size = ?dmabuf.size(), format = ?dmabuf.format(),
++                    flags = ?dmabuf.flags(), hint = ?dmabuf.node(),
++                    sampling_node = ?device.inner.render_node,
++                    offsets = ?dmabuf.offsets().collect::<Vec<_>>(),
++                    strides = ?dmabuf.strides().collect::<Vec<_>>(),
++                    "DMA-BUF import diagnostic (opt-in)");
++            }
++        }
++
+         let new_client = if let Some(client) = client {
+             let new = device.inner.active_clients.insert(client.id());
+             device.inner.update_egl(

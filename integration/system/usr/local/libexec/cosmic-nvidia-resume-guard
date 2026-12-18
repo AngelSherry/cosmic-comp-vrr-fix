@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+"""Bounded COSMIC/NVIDIA resume recovery; never runs outside explicit service invocation."""
+import argparse,fcntl,json,os,pathlib,signal,struct,subprocess,time,ctypes,stat,platform
+P=pathlib.Path
+
+def cmd(*args):
+    return subprocess.check_output(args,text=True,timeout=5).strip()
+
+def properties(*args):
+    return dict(line.split('=',1) for line in cmd('loginctl',*args).splitlines() if '=' in line)
+
+def client_state(text):
+    rows=[line.split() for line in text.splitlines()[1:] if line.strip()]
+    if not rows or any(len(r)<6 or r[3] not in ('y','n') for r in rows):
+        raise RuntimeError('Unrecognized DRM clients table')
+    return {'master':any(r[3]=='y' for r in rows),
+            'logind':any(r[0]=='systemd-logind' for r in rows)}
+
+def snapshot():
+    sid=properties('show-seat','seat0','-p','ActiveSession').get('ActiveSession','')
+    if not sid: raise RuntimeError('No active seat0 session')
+    p=properties('show-session',sid,'-p','Active','-p','Type','-p','VTNr','-p','User','-p','Remote')
+    vt=int(p.get('VTNr','0')); uid=int(p.get('User','-1'))
+    if p.get('Active')!='yes' or p.get('Type')!='wayland' or p.get('Remote')!='no' or not 1<=vt<=63:
+        raise RuntimeError('Not an active local Wayland VT')
+    if P('/sys/class/tty/tty0/active').read_text().strip()!=f'tty{vt}':
+        raise RuntimeError('Foreground VT does not match session')
+    compositors=[]
+    for proc in P('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid==uid and (proc/'comm').read_text().strip()=='cosmic-comp':
+                compositors.append(int(proc.name))
+        except OSError: pass
+    if len(compositors)!=1: raise RuntimeError('Expected one COSMIC compositor')
+    cards={}
+    for card in P('/sys/class/drm').glob('card[0-9]*'):
+        if not card.name[4:].isdigit(): continue
+        vendor=(card/'device/vendor').read_text().strip()
+        if vendor not in ('0x10de','0x1002'): continue
+        state=client_state((P('/sys/kernel/debug/dri')/card.name[4:]/'clients').read_text())
+        state['vendor']=vendor;cards[card.name]=state
+    return {'session':sid,'vt':vt,'uid':uid,'pid':compositors[0],'cards':cards}
+
+def needs_recovery(s):
+    nv=[v for v in s['cards'].values() if v['vendor']=='0x10de']
+    amd=[v for v in s['cards'].values() if v['vendor']=='0x1002']
+    # Deliberately narrow: working AMD + logind-owned NVIDIA fd with no master.
+    return bool(nv and amd and all(v['master'] for v in amd)
+                and any(v['logind'] and not v['master'] for v in nv))
+
+def identity(s): return (s['session'],s['vt'],s['uid'],s['pid'],tuple(sorted(s['cards'])))
+
+def spare_vt():
+    with open('/dev/tty0','rb',buffering=0) as f:
+        _,_,busy=struct.unpack('HHH',fcntl.ioctl(f,0x5603,bytes(6)))
+    occupied={int(l.split('=')[1]) for sid in cmd('loginctl','list-sessions','--no-legend').splitlines()
+              for l in cmd('loginctl','show-session',sid.split()[0],'-p','VTNr').splitlines() if l.startswith('VTNr=')}
+    for vt in (12,13,14,15):
+        if not (busy & (1<<vt)) and vt not in occupied:
+            if cmd('systemctl','show',f'getty@tty{vt}.service','-p','ActiveState','--value')=='inactive': return vt
+    raise RuntimeError('No verified unused spare VT')
+
+# Bounded, root-only incident records. Recording errors must not block recovery.
+LOG_ROOT = pathlib.Path('/var/lib/cosmic-nvidia-resume-guard')
+EVENTS = []
+INCIDENT = None
+REPORT = None
+
+def atomic_json(path, data, limit):
+    raw=(json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode()
+    if len(raw)>limit: raise ValueError('Diagnostic record exceeded size cap')
+    tmp=path.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as f: f.write(raw)
+    os.replace(tmp,path)
+
+def recent_journal(selector):
+    result=subprocess.run(['journalctl','-b','--since','3 minutes ago','--no-pager','-n','80','-o','json',
+        '--output-fields=__REALTIME_TIMESTAMP,MESSAGE,F_ERR,CODE_FILE,CODE_LINE,SYSLOG_IDENTIFIER',*selector],
+        capture_output=True,text=True,timeout=2)
+    rows=[]
+    for line in result.stdout.splitlines():
+        try:
+            entry=json.loads(line)
+            rows.append({k:str(entry[k])[:700] for k in ('__REALTIME_TIMESTAMP','MESSAGE','F_ERR','CODE_FILE','CODE_LINE','SYSLOG_IDENTIFIER') if k in entry})
+        except (ValueError,TypeError): continue
+    # Keep the tail of each stream within 16 KiB, without cutting JSON records.
+    while len(json.dumps(rows,ensure_ascii=False).encode())>16*1024: rows.pop(0)
+    return rows
+
+def record_event(event,data):
+    global INCIDENT,REPORT
+    if os.geteuid()!=0:return
+    LOG_ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    item={'time_ns':time.time_ns(),'monotonic_ns':time.monotonic_ns(),'event':event,**data}
+    EVENTS.append(item);del EVENTS[:-20]
+    trigger=event=='recovery-start' or event=='stopped' or (event=='snapshot' and needs_recovery(data['state']))
+    if trigger and INCIDENT is None:
+        INCIDENT=LOG_ROOT/('incident-'+str(time.time_ns())+'.json')
+        REPORT={'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                'kernel':os.uname().release,'events':list(EVENTS),'journal':{},
+                'limits':{'retained_incidents':5,'bytes_per_incident':131072,'journal_window_seconds':180}}
+        # Persist the pre-recovery state before collecting anything slower.
+        atomic_json(INCIDENT,REPORT,128*1024)
+        # Rotate before querying logs, so an interrupted collector stays bounded.
+        for old in sorted(LOG_ROOT.glob('incident-*.json'))[:-5]:old.unlink()
+        for name,selector in [('kernel',['-k']),('logind',['-u','systemd-logind.service']),('compositor',['_COMM=cosmic-comp'])]:
+            try:REPORT['journal'][name]=recent_journal(selector)
+            except Exception as e:REPORT['journal'][name]={'collection_error':str(e)[:200]}
+    if INCIDENT is not None:
+        REPORT['events']=list(EVENTS)
+        atomic_json(INCIDENT,REPORT,128*1024)
+    atomic_json(LOG_ROOT/'latest.json',{'last_event':item,'incident':INCIDENT.name if INCIDENT else None},4096)
+
+def log(event,**data):
+    print(json.dumps({'event':event,**data},sort_keys=True),flush=True)
+    try:record_event(event,data)
+    except Exception as e:print(json.dumps({'event':'diagnostic-write-failed','error':str(e)[:200]}),flush=True)
+
+
+def restore_logind_master(first):
+    # Duplicate the EXISTING file description. Opening /proc/PID/fd/N instead
+    # would create a new DRM client and is deliberately forbidden here.
+    if platform.machine()!='x86_64': raise RuntimeError('pidfd syscall architecture not reviewed')
+    pid=int(cmd('systemctl','show','systemd-logind.service','-p','MainPID','--value'))
+    if pid<=1 or P(f'/proc/{pid}/comm').read_text().strip()!='systemd-logind':
+        raise RuntimeError('Unexpected logind process')
+    pidfd=os.pidfd_open(pid)
+    changed=False
+    try:
+        for card,state in first['cards'].items():
+            if state['vendor']!='0x10de' or state['master']:continue
+            device=P('/dev/dri')/card;number=device.stat().st_rdev
+            fds=[]
+            for entry in P(f'/proc/{pid}/fd').iterdir():
+                try:
+                    st=entry.stat()
+                    if stat.S_ISCHR(st.st_mode) and st.st_rdev==number:fds.append(int(entry.name))
+                except FileNotFoundError:pass
+            if len(fds)!=1:raise RuntimeError('Expected exactly one logind fd for '+card)
+            libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+            duplicate=libc.syscall(438,pidfd,fds[0],0) # pidfd_getfd on x86_64
+            if duplicate<0:raise OSError(ctypes.get_errno(),'pidfd_getfd')
+            try:
+                st=os.fstat(duplicate)
+                if not stat.S_ISCHR(st.st_mode) or st.st_rdev!=number:
+                    raise RuntimeError('logind fd changed during duplication')
+                current=snapshot()
+                if identity(current)!=identity(first):raise RuntimeError('Session changed before direct recovery')
+                if current['cards'][card]['master']:continue
+                if not needs_recovery(current):raise RuntimeError('Recovery condition changed')
+                log('direct-master-start',card=card,logind_pid=pid,fd=fds[0])
+                try:fcntl.ioctl(duplicate,0x641e,0)
+                except OSError as e:
+                    log('direct-master-error',card=card,errno=e.errno);raise
+                changed=True;log('direct-master-return',card=card,result=0)
+            finally:os.close(duplicate)
+    finally:os.close(pidfd)
+    return changed
+
+def main(check=False):
+    if os.geteuid()!=0: raise RuntimeError('Requires root for read-only debugfs checks')
+    with open('/run/cosmic-nvidia-resume-guard.lock','w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if not check: time.sleep(3)
+        first=snapshot();log('snapshot',state=first)
+        if not needs_recovery(first): log('healthy-or-not-applicable');return
+        if check: log('recovery-needed-check-only');return
+        # Require the exact same session and failure over a further 3 seconds.
+        for _ in range(3):
+            time.sleep(1);current=snapshot()
+            if identity(current)!=identity(first) or not needs_recovery(current):
+                log('recovery-cancelled-state-changed');return
+        # First repair the original logind file description without VT churn.
+        try:
+            if restore_logind_master(first):
+                time.sleep(0.2);restored=snapshot()
+                log('direct-master-verification',state=restored)
+                if identity(restored)==identity(first) and all(v['master'] for v in restored['cards'].values()):
+                    log('recovered-without-vt');return
+        except Exception as e:
+            log('direct-master-unavailable',error=str(e)[:240])
+        spare=spare_vt()
+        current=snapshot()
+        if identity(current)!=identity(first) or not needs_recovery(current):
+            log('recovery-cancelled-state-changed');return
+        original=first['vt'];log('recovery-start',original=original,spare=spare)
+        def terminate(*_): raise InterruptedError('service interrupted')
+        signal.signal(signal.SIGTERM,terminate);signal.signal(signal.SIGINT,terminate)
+        try:
+            cmd('/usr/bin/chvt',str(spare));time.sleep(2)
+        finally:
+            if P('/sys/class/tty/tty0/active').read_text().strip()==f'tty{spare}':
+                cmd('/usr/bin/chvt',str(original))
+        time.sleep(3)
+        final=snapshot();log('recovery-result',state=final)
+        if identity(final)!=identity(first) or not all(v['master'] for v in final['cards'].values()):
+            raise RuntimeError('Recovery unverified; no further retries')
+        log('recovered')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('--check',action='store_true');a=p.parse_args()
+    try:main(a.check)
+    except Exception as e:
+        log('stopped',error=str(e));raise SystemExit(1)

@@ -1,0 +1,76 @@
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -18,7 +18,7 @@
+ use render::gles::GbmGlowBackend;
+ use smithay::{
+     backend::{
+-        allocator::{Buffer, dmabuf::Dmabuf, format::FormatSet},
++        allocator::{Buffer, Modifier, dmabuf::Dmabuf, format::FormatSet},
+         drm::{DrmDeviceFd, DrmNode, NodeType, VrrSupport, output::DrmOutputRenderElements},
+         egl::{EGLContext, EGLDevice, EGLDisplay},
+         input::InputEvent,
+@@ -60,6 +60,7 @@
+ };
+ 
+ mod device;
++mod dmabuf_sampling;
+ mod drm_helpers;
+ pub mod render;
+ mod surface;
+@@ -651,9 +652,41 @@
+         _global: &DmabufGlobal,
+         dmabuf: Dmabuf,
+     ) -> Result<DrmNode> {
+-        let device_node = dmabuf
++        let mut device_node = dmabuf
+             .node()
+             .unwrap_or_else(|| self.primary_node.read().unwrap().unwrap());
++
++        // A missing client hint does not establish who allocated this buffer.
++        // LINEAR/implicit NVIDIA buffers can pass EGL import on AMD, then abort
++        // Mesa on first sampling. Choosing AMD here also bypasses the NVIDIA
++        // export guard because MultiRenderer trusts the node we assign below.
++        // With an enabled NVIDIA output, sample ambiguous buffers there first; the
++        // existing export guard supplies a CPU copy if AMD needs the texture.
++        if dmabuf.node().is_none()
++            && matches!(dmabuf.format().modifier, Modifier::Linear | Modifier::Invalid)
++        {
++            let fallback_is_amd = self
++                .drm_devices
++                .values()
++                .find(|dev| dev.inner.render_node == device_node)
++                .and_then(|dev| dev.drm.device().device_fd().get_driver().ok())
++                .is_some_and(|driver| driver.name().as_encoded_bytes() == b"amdgpu");
++            if fallback_is_amd {
++                if let Some(preferred) = self.drm_devices.values().find(|dev| {
++                    dev.drm.device().device_fd().get_driver().is_ok_and(|driver| {
++                        dmabuf_sampling::safe_sampling_candidate(
++                            driver.name().as_encoded_bytes(),
++                            dev.texture_formats.contains(&dmabuf.format()),
++                            dev.inner.surfaces.values().any(|s| s.output.is_enabled()),
++                        )
++                    })
++                }) {
++                    device_node = preferred.inner.render_node;
++                    debug!(?device_node, format = ?dmabuf.format(),
++                        "Selecting NVIDIA sampling for unhinted ambiguous DMA-BUF");
++                }
++            }
++        }
+         let mut device = self
+             .drm_devices
+             .values_mut()
+--- /dev/null
++++ b/src/backend/kms/dmabuf_sampling.rs
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Sampling policy, NOT physical buffer ownership detection. DRM fdinfo only
++// reports "drm" for both vendors on the affected host and cannot identify one.
++// Do not wake an otherwise unused NVIDIA display path for laptop-only imports.
++pub(super) fn safe_sampling_candidate(
++    driver: &[u8],
++    supports_format: bool,
++    has_enabled_output: bool,
++) -> bool {
++    supports_format && has_enabled_output && matches!(driver, b"nvidia" | b"nvidia-drm")
++}

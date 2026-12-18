@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(realpath "$1"); work=$(realpath "$2"); jobs=$3; shift 3
+sed -i "/^DownloadUser[ ]*=/d" "$root/etc/pacman.conf"
+if ! grep -q '^builder:' "$root/etc/passwd"; then
+  printf 'builder:x:1000:1000::/build/home:/bin/bash\n' >> "$root/etc/passwd"
+  printf 'builder:x:1000:\n' >> "$root/etc/group"
+  printf '127.0.0.1 localhost archbuild\n' > "$root/etc/hosts"
+  mkdir -p "$root/build"
+  bwrap --unshare-all --uid 0 --gid 0 --bind "$root" / --clearenv --setenv PATH /usr/bin --proc /proc --dev /dev --tmpfs /tmp -- /bin/bash -ec 'ldconfig; trust extract-compat; if command -v glib-compile-schemas >/dev/null; then glib-compile-schemas /usr/share/glib-2.0/schemas; fi'
+fi
+cat > "$work/makepkg.conf" <<CONF
+source /etc/makepkg.conf
+for cfg in /etc/makepkg.conf.d/*.conf; do [[ ! -f \$cfg ]] || source "\$cfg"; done
+PACKAGER='Arch Builder <builder@example.invalid>'
+OPTIONS+=('!debug')
+MAKEFLAGS='-j$jobs'
+LTOFLAGS='-flto=$jobs'
+CFLAGS+=" -ffile-prefix-map=/build=/usr/src/build"
+CXXFLAGS+=" -ffile-prefix-map=/build=/usr/src/build"
+RUSTFLAGS+=" --remap-path-prefix=/build=/usr/src/build"
+CONF
+opts=()
+if [[ ${OFFLINE:-0} == 1 ]]; then
+ opts+=(--setenv CARGO_NET_OFFLINE true --setenv npm_config_offline true)
+else
+ opts+=(--share-net --ro-bind /etc/resolv.conf /etc/resolv.conf)
+fi
+if [[ -x "$root/opt/cuda/bin/nvcc" ]]; then
+ opts+=(--setenv CUDA_PATH /opt/cuda --setenv NVCC_CCBIN /usr/bin/g++ --setenv PATH /opt/cuda/bin:/usr/bin)
+fi
+exec nice -n 12 bwrap --die-with-parent --unshare-all --uid 1000 --gid 1000 --hostname archbuild --clearenv --setenv HOME /build/home --setenv USER builder --setenv LOGNAME builder --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv CARGO_BUILD_JOBS "$jobs" --setenv CMAKE_BUILD_PARALLEL_LEVEL "$jobs" --setenv npm_config_audit false --setenv npm_config_fund false --setenv GIT_TERMINAL_PROMPT 0 --ro-bind "$root" / --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --bind "$work" /build --chdir /build/pkg "${opts[@]}" -- "$@"

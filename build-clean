@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Package a reviewed Arch recipe in a disposable x86_64 root. Never install on the host."""
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ARCH = HERE / 'arch'
+MIRRORS = ('https://geo.mirror.pkgbuild.com', 'https://fastly.mirror.pkgbuild.com',
+           'https://mirrors.kernel.org/archlinux')
+ENV = dict(PATH='/usr/bin', LANG='C.UTF-8', LC_ALL='C.UTF-8', HOME='/nonexistent')
+
+
+def run(*args, **kwargs):
+    return sp.run(args, env=ENV, check=True, **kwargs)
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def get(name, target, expected=None):
+    for site in MIRRORS:
+        try:
+            run('curl', '-q', '--proto', '=https', '--proto-redir', '=https',
+                '--retry', '2', '--connect-timeout', '15', '--max-time', '1200',
+                '-fsSL', '-o', target, site + '/' + name)
+            if not expected or sha(target) == expected:
+                return
+        except sp.CalledProcessError:
+            pass
+    raise RuntimeError(f'Cannot verify {name}; try again after mirror sync')
+
+
+def inputs(recipe, dest):
+    info = (recipe / '.SRCINFO').read_text()
+    deps = {'base', 'base-devel'}
+    files = {'PKGBUILD', '.SRCINFO'}
+    for key, val in re.findall(r'^\s*(\w+) = (.+)$', info, re.M):
+        if key in ('depends', 'makedepends', 'checkdepends', 'depends_x86_64',
+                   'makedepends_x86_64', 'checkdepends_x86_64'):
+            name = re.split('[=<>]', val)[0]
+            deps.add({'libseat.so': 'seatd', 'cargo': 'rust'}.get(name, name))
+        if key in ('install', 'source', 'source_x86_64') and '://' not in val:
+            if not re.fullmatch('[a-zA-Z0-9_.+-]+', val):
+                raise ValueError(val)
+            files.add(val)
+    for name in files:
+        src = recipe / name
+        if src.is_symlink() or not src.is_file():
+            raise ValueError(f'Missing or indirect recipe input: {name}')
+        shutil.copyfile(src, dest / name)
+    return sorted(deps)
+
+
+def bootstrap(tmp, deps, snapshot=None):
+    root = tmp / 'root'
+    db = root / 'var/lib/pacman'
+    sync = db / 'sync'
+    sync.mkdir(parents=True)
+    pool = tmp / 'pool'
+    pool.mkdir()
+    conf = tmp / 'pacman.conf'
+    conf.write_text('[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\n'
+                    '[core]\nServer = file:///work/pool\n[extra]\nServer = file:///work/pool\n')
+    for repo in ('core', 'extra'):
+        dst = sync / (repo + '.db')
+        if snapshot:
+            shutil.copyfile(snapshot / 'sync' / dst.name, dst)
+        else:
+            get(f'{repo}/os/x86_64/{repo}.db', dst)
+    lines = run('pacman', '--config', conf, '--root', root, '--dbpath', db, '--cachedir', pool,
+                '-Sp', '--noconfirm', '--print-format', '%r %n %f %h', *deps,
+                text=True, stdout=sp.PIPE).stdout.splitlines()
+    plan = [line.split() for line in lines]
+    if not plan or any(r not in ('core', 'extra') or Path(f).name != f or
+                       not re.fullmatch('[0-9a-f]{64}', h) for r, n, f, h in plan):
+        raise RuntimeError('Invalid Arch package set')
+    (tmp / 'names.txt').write_text(''.join(n + '\n' for r, n, f, h in plan))
+
+    def fetch(item):
+        repo, name, filename, digest = item
+        target = pool / filename
+        caches = [Path('/var/cache/pacman/pkg')]
+        if snapshot:
+            caches.insert(0, snapshot / 'pool')
+        for cache in caches:
+            f = cache / filename
+            if f.is_file() and sha(f) == digest:
+                run('cp', '--reflink=auto', f, target)
+                break
+        else:
+            get(f'{repo}/os/x86_64/{filename}', target, digest)
+        if sha(target) != digest:
+            raise RuntimeError('Archive changed during copy: ' + filename)
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool_workers:
+        list(pool_workers.map(fetch, plan))
+    # pacman validates the package signatures against a fresh Arch-only keyring.
+    # Some pacman versions request the detached file even for a cached package.
+    required = {f for _, _, f, _ in plan}
+    for repo in ('core', 'extra'):
+        with tarfile.open(sync / (repo + '.db')) as t:
+            for m in t:
+                if not m.name.endswith('/desc'):
+                    continue
+                fields = t.extractfile(m).read().decode().splitlines()
+                f = fields[fields.index('%FILENAME%') + 1]
+                if f in required:
+                    sig = fields[fields.index('%PGPSIG%') + 1]
+                    (pool / (f + '.sig')).write_bytes(base64.b64decode(sig, validate=True))
+                    required.remove(f)
+    if required:
+        raise RuntimeError('Missing Arch signatures')
+    # List system hooks in isolation; only their basenames are used as masks.
+    run('bwrap', '--unshare-all', '--die-with-parent', '--uid', '0', '--gid', '0', '--cap-add', 'CAP_SYS_CHROOT',
+        '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+        '--symlink', 'usr/lib', '/lib64', '--symlink', 'usr/bin', '/sbin',
+        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/etc', '--tmpfs', '/run', '--tmpfs', '/tmp',
+        '--bind', tmp, '/work', '--ro-bind', ARCH / 'bootstrap', '/bootstrap',
+        '--setenv', 'HOME', '/work/home', '--chdir', '/work', '--', '/bin/bash', '/bootstrap')
+    installed = set()
+    for desc in (db / 'local').glob('*/desc'):
+        records = desc.read_text().splitlines()
+        installed.add(records[records.index('%NAME%') + 1])
+    if installed != {name for _, name, _, _ in plan}:
+        raise RuntimeError('Root inventory differs from signed package plan')
+    return root
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--recipe', type=Path, default=HERE)
+    ap.add_argument('--jobs', type=int, default=4)
+    ap.add_argument('--backup-dir', type=Path, help='Preserve a previous local build of the same version')
+    ap.add_argument('--prepare-only', action='store_true')
+    ap.add_argument('--snapshot', type=Path, help='Arch sync/{core,extra}.db and optional signed pool/')
+    args = ap.parse_args()
+    if not 1 <= args.jobs <= 32 or os.geteuid() == 0 or os.uname().machine != 'x86_64':
+        ap.error('Run as a normal user on x86_64 with 1–32 jobs')
+    recipe = args.recipe.resolve()
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='clean-arch-', dir=cache) as tmp:
+        tmp = Path(tmp).resolve()
+        work = tmp / 'build'
+        dest = work / 'pkg'
+        dest.mkdir(parents=True)
+        (work / 'home').mkdir()
+        deps = inputs(recipe, dest)
+        root = bootstrap(tmp, deps, args.snapshot)
+        cmd = ['bash', ARCH / 'sandbox', root, work, str(args.jobs)]
+        run(*cmd, 'bash', '-ec', 'makepkg --config /build/makepkg.conf --printsrcinfo > /build/metadata')
+        if (work / 'metadata').read_bytes() != (dest / '.SRCINFO').read_bytes():
+            raise RuntimeError('Regenerate .SRCINFO and review dependencies before rebuilding')
+        opts = ['--nobuild'] if args.prepare_only else []
+        run(*cmd, 'makepkg', '--config', '/build/makepkg.conf', '--noconfirm', '--nocolor', *opts)
+        if args.prepare_only:
+            return
+        pkg, = dest.glob('*.pkg.tar.zst')
+        run('python3', '-B', ARCH / 'verify.py', pkg, recipe, root)
+        out = recipe / pkg.name
+        if out.is_symlink():
+            raise RuntimeError('Refusing to replace a symbolic link')
+        if out.exists() and sha(out) != sha(pkg):
+            if args.backup_dir is None:
+                raise RuntimeError(f'{out.name} already exists; bump pkgrel or use --backup-dir')
+            backup = args.backup_dir / sha(out)
+            backup.mkdir(parents=True, exist_ok=True)
+            previous = backup / out.name
+            if not previous.exists():
+                shutil.copy2(out, previous)
+            if sha(previous) != sha(out):
+                raise RuntimeError('Backup mismatch')
+        with tempfile.NamedTemporaryFile(dir=recipe, delete=False) as f:
+            try:
+                with pkg.open('rb') as src:
+                    shutil.copyfileobj(src, f)
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                os.replace(f.name, out)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+        print(sha(out), out)
+
+
+if __name__ == '__main__':
+    main()

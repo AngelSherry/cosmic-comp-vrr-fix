@@ -1,0 +1,17 @@
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -686,10 +686,13 @@
+             force_effect_redraw = true;
+         }
+ 
+-        // for backdrop elements check if anything below them changed and add full-damage, if it did.
++        // Propagate backdrop dependencies in drawing order (back-to-front).
++        // A lower effect expands damage to its capture region; overlapping
++        // effects above it must observe that expansion in this same frame.
+         for (z_index, element) in render_elements
+             .iter()
+             .enumerate()
++            .rev()
+             .filter(|(_, e)| e.is_framebuffer_effect())
+         {
+             let damage_index = if force_effect_redraw {

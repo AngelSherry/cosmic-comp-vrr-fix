@@ -1,0 +1,110 @@
+diff --git a/src/backend/render/cursor.rs b/src/backend/render/cursor.rs
+index 02da0685..0d9ff380 100644
+--- a/src/backend/render/cursor.rs
++++ b/src/backend/render/cursor.rs
+@@ -491,6 +491,7 @@ pub struct CursorStateInner {
+     image_cache: Vec<CachedFrame>,
+ 
+     hidden: Option<HideReason>,
++    pub(crate) touch_hidden: bool,
+     idle_timer: Option<RegistrationToken>,
+     last_armed: Option<Instant>,
+     last_pointer_activity: Instant,
+@@ -724,6 +725,7 @@ impl Default for CursorStateInner {
+             image_cache: Vec::new(),
+ 
+             hidden: None,
++            touch_hidden: false,
+             last_pointer_activity: Instant::now(),
+             idle_timer: None,
+             last_armed: None,
+@@ -777,7 +779,7 @@ pub fn draw_cursor<R>(
+     let mut state_ref = seat_userdata.get::<CursorState>().unwrap().lock().unwrap();
+     let state = &mut *state_ref;
+ 
+-    if state.hidden.is_some() {
++    if state.hidden.is_some() || state.touch_hidden {
+         return;
+     }
+ 
+@@ -875,6 +877,8 @@ pub fn notify_cursor_activity(state: &State, seat: &Seat<State>, kind: PointerEv
+     let revealed = {
+         let mut inner = cursor_state.lock().unwrap();
+         inner.last_pointer_activity = Instant::now();
++        let touch_revealed = inner.touch_hidden && matches!(kind, PointerEventKind::Motion);
++        if touch_revealed { inner.touch_hidden = false; }
+         match inner.hidden {
+             Some(reason) if reason.revealed_by(kind) => {
+                 inner.hidden = None;
+@@ -882,7 +886,7 @@ pub fn notify_cursor_activity(state: &State, seat: &Seat<State>, kind: PointerEv
+             }
+             // Still hidden on purpose: leave the timer alone.
+             Some(_) => return false,
+-            None => false,
++            None => touch_revealed,
+         }
+     };
+ 
+@@ -1039,3 +1043,19 @@ mod test {
+         }
+     }
+ }
++
++/// Input modality only: do not overwrite the client cursor or pointer-lock state.
++pub fn notify_touch_activity(state: &mut State, seat: &Seat<State>) {
++    let mut cursor = seat.user_data().get::<CursorState>().unwrap().lock().unwrap();
++    cursor.touch_hidden = true;
++    let timer = cursor.idle_timer.take();
++    cursor.last_armed = None;
++    drop(cursor);
++    if let Some(timer) = timer {
++        state.common.event_loop_handle.remove(timer);
++    }
++    let outputs: Vec<_> = state.common.shell.read().outputs().cloned().collect();
++    for output in outputs {
++        state.backend.schedule_render(&output);
++    }
++}
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 0f62b6ae..8b11699d 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -3,7 +3,7 @@
+ use crate::{
+     backend::render::{
+         ElementFilter,
+-        cursor::{PointerEventKind, notify_cursor_activity},
++        cursor::{PointerEventKind, notify_cursor_activity, notify_touch_activity},
+     },
+     config::{
+         Action, Config, PrivateAction,
+@@ -1585,6 +1585,7 @@ impl State {
+                     let focus_target = State::element_under(position, &output, &shell, &seat);
+ 
+                     std::mem::drop(shell);
++                    notify_touch_activity(self, &seat);
+ 
+                     let serial = SERIAL_COUNTER.next_serial();
+                     let touch = seat.get_touch().unwrap();
+@@ -1650,6 +1651,7 @@ impl State {
+                         .map(|(target, pos)| (target, pos.as_logical()));
+ 
+                     std::mem::drop(shell);
++                    notify_touch_activity(self, &seat);
+ 
+                     let touch = seat.get_touch().unwrap();
+                     touch.motion(
+diff --git a/src/shell/seats.rs b/src/shell/seats.rs
+index 27b608cf..c2a1f160 100644
+--- a/src/shell/seats.rs
++++ b/src/shell/seats.rs
+@@ -480,6 +480,9 @@ impl SeatExt for Seat<State> {
+     }
+ 
+     fn cursor_image_status(&self) -> CursorImageStatus {
++        if self.user_data().get::<CursorState>().is_some_and(|s| s.lock().unwrap().touch_hidden) {
++            return CursorImageStatus::Hidden;
++        }
+         let lock = self.user_data().get::<Mutex<CursorImageStatus>>().unwrap();
+         // Reset the cursor if the surface is no longer alive
+         let mut cursor_status = lock.lock().unwrap();
