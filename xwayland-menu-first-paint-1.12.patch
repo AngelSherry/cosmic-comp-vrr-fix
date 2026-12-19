@@ -1,0 +1,477 @@
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -1,4 +1,5 @@
+ pub(crate) mod dismissal;
++pub(crate) mod menu_paint;
+ pub(crate) mod popup;
+ mod workarea;
+ 
+@@ -909,6 +910,7 @@
+ 
+     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+         dismissal::closed(self, &window);
++        menu_paint::unmap(&window);
+         let mut shell = self.common.shell.write();
+         if window.is_override_redirect() {
+             shell.override_redirect_windows.retain(|or| or != &window);
+@@ -996,6 +998,9 @@
+                     if let Some(popup) =
+                         popup::configure(&window, &output, current.loc, (x, y, w, h))
+                     {
++                        if popup != current {
++                            menu_paint::prepare(&window, &self.common.event_loop_handle);
++                        }
+                         geo = popup;
+                     } else if let (Some(x), Some(y), Some(_), Some(_)) = (x, y, w, h) {
+                         // Preserve the separate CSD maximize/restore policy.
+--- /dev/null
++++ b/src/xwayland/menu_paint.rs
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Xwayland may commit a black/white clear before painting a fixed transient
++//! menu. Switching between menu bar entries often reuses the same wl_surface.
++//! Only the render element changes; never withhold commits or frame callbacks.
++use std::{
++    sync::Mutex,
++    time::{Duration, Instant},
++};
++
++use calloop::{
++    LoopHandle,
++    timer::{TimeoutAction, Timer},
++};
++use smithay::{
++    backend::renderer::utils::RendererSurfaceStateUserData,
++    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
++    utils::Rectangle,
++    wayland::compositor::{
++        Damage, SurfaceAttributes, SurfaceData, add_post_commit_hook, with_states,
++    },
++    xwayland::{X11Surface, xwm::WmWindowType},
++};
++
++use crate::state::State;
++
++// Covers a 50 ms repaint plus one 60 Hz presentation interval. This is a
++// fallback deadline for solid fills, not a minimum display latency.
++const GRACE: Duration = Duration::from_millis(72);
++// Xwayland can be waiting for the first frame callback while a driver
++// lazily compiles the shader. Allow for this once, not on every resize.
++const INITIAL_GRACE: Duration = Duration::from_millis(128);
++
++#[derive(Default)]
++struct Transition {
++    mapped: bool,
++    last_damage: Option<Instant>,
++    deadline: Option<Instant>,
++}
++
++impl Transition {
++    // Only one timer per surface. A real configure always renews the
++    // deadline; consecutive repaints must not hold a solid menu forever.
++    fn start(&mut self, now: Instant, geometry: bool) -> bool {
++        if !self.mapped {
++            return false;
++        }
++        let last = self.last_damage.replace(now);
++        if !geometry && last.is_some_and(|t| now.duration_since(t) < GRACE) {
++            return false;
++        }
++        let end = now + if last.is_none() { INITIAL_GRACE } else { GRACE };
++        let end = self.deadline.map_or(end, |t| t.max(end));
++        self.deadline.replace(end).is_none()
++    }
++
++    fn active(&self, now: Instant) -> bool {
++        self.mapped && self.deadline.is_some_and(|t| now < t)
++    }
++}
++
++type Paint = Mutex<Transition>;
++
++pub(crate) fn active(states: &SurfaceData) -> bool {
++    states
++        .data_map
++        .get::<Paint>()
++        .is_some_and(|paint| paint.lock().unwrap().active(Instant::now()))
++}
++
++fn begin(surface: &WlSurface, handle: &LoopHandle<'static, State>, geometry: bool) {
++    let schedule = with_states(surface, |s| {
++        s.data_map
++            .get::<Paint>()
++            .is_some_and(|p| p.lock().unwrap().start(Instant::now(), geometry))
++    });
++    if !schedule {
++        return;
++    }
++    let weak = surface.downgrade();
++    let timer = Timer::from_duration(GRACE);
++    if let Err(err) = handle.insert_source(timer, move |_, _, state| {
++        let Ok(surface) = weak.upgrade() else {
++            return TimeoutAction::Drop;
++        };
++        let next = with_states(&surface, |s| {
++            let mut phase = s.data_map.get::<Paint>()?.lock().unwrap();
++            if phase.active(Instant::now()) {
++                return phase.deadline;
++            }
++            phase.deadline = None;
++            None
++        });
++        if let Some(t) = next {
++            return TimeoutAction::ToInstant(t);
++        }
++        // A genuinely all-white/black menu may have no further commits.
++        let shell = state.common.shell.read();
++        if let Some(output) = shell.visible_output_for_surface(&surface) {
++            state.backend.schedule_render(output);
++        }
++        TimeoutAction::Drop
++    }) {
++        with_states(surface, |s| {
++            if let Some(p) = s.data_map.get::<Paint>() {
++                p.lock().unwrap().deadline = None;
++            }
++        });
++        tracing::warn!("Could not schedule menu repaint: {err}");
++    }
++}
++
++pub(crate) fn prepare(window: &X11Surface, handle: &LoopHandle<'static, State>) {
++    if window.window_type() != Some(WmWindowType::Dialog) || !super::popup::positioned(window) {
++        return;
++    }
++    let Some(surface) = window.wl_surface() else {
++        return;
++    };
++    let first = with_states(&surface, |s| {
++        let first = s
++            .data_map
++            .insert_if_missing_threadsafe::<Paint, _>(Default::default);
++        s.data_map.get::<Paint>().unwrap().lock().unwrap().mapped = true;
++        first
++    });
++    if first {
++        // Some clients clear the OLD size just before ConfigureRequest.
++        // Watch only this menu, before on_commit_buffer_handler drains damage.
++        add_post_commit_hook::<State, _>(&surface, |state, _, surface| {
++            let repaint = with_states(surface, |s| {
++                let Some(data) = s.data_map.get::<RendererSurfaceStateUserData>() else {
++                    return false;
++                };
++                let (surface_size, buffer_size) = {
++                    let old = data.lock().unwrap();
++                    (
++                        old.surface_size(),
++                        old.buffer_size()
++                            .map(|size| size.to_buffer(old.buffer_scale(), old.buffer_transform())),
++                    )
++                };
++                // Partial damage (e.g. highlighting the first item) is not a clear.
++                s.cached_state
++                    .get::<SurfaceAttributes>()
++                    .current()
++                    .damage
++                    .iter()
++                    .any(|d| match d {
++                        Damage::Surface(r) => surface_size
++                            .is_some_and(|size| r.contains_rect(Rectangle::from_size(size))),
++                        Damage::Buffer(r) => buffer_size
++                            .is_some_and(|size| r.contains_rect(Rectangle::from_size(size))),
++                    })
++            });
++            if repaint {
++                begin(surface, &state.common.event_loop_handle, false);
++            }
++        });
++    }
++    begin(&surface, handle, true);
++}
++
++pub(super) fn unmap(window: &X11Surface) {
++    if let Some(surface) = window.wl_surface() {
++        with_states(&surface, |s| {
++            if let Some(p) = s.data_map.get::<Paint>() {
++                p.lock().unwrap().mapped = false;
++            }
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn menu_resize_extends_one_deadline_while_continuous_damage_expires() {
++        let mut s = Transition {
++            mapped: true,
++            ..Default::default()
++        };
++        let now = Instant::now();
++        assert!(s.start(now, true));
++        let resize = now + INITIAL_GRACE - GRACE / 2;
++        assert!(!s.start(resize, true));
++        assert!(s.active(now + INITIAL_GRACE));
++        assert!(!s.start(now + INITIAL_GRACE, false));
++        assert!(!s.active(resize + GRACE));
++    }
++
++    #[test]
++    fn old_size_clear_after_idle_rearms_but_unmapped_surface_cannot() {
++        let mut s = Transition {
++            mapped: true,
++            ..Default::default()
++        };
++        let now = Instant::now();
++        assert!(s.start(now, true));
++        s.deadline = None;
++        assert!(s.start(now + GRACE * 2, false));
++        s.mapped = false;
++        assert!(!s.active(now + GRACE * 2));
++        assert!(!s.start(now + GRACE * 3, false));
++    }
++}
+--- a/src/wayland/handlers/xwayland_shell.rs
++++ b/src/wayland/handlers/xwayland_shell.rs
+@@ -1,10 +1,19 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ use crate::state::State;
+-use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
++use smithay::{
++    reexports::wayland_server::protocol::wl_surface::WlSurface,
++    wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
++    xwayland::{X11Surface, xwm::XwmId},
++};
+ 
+ impl XWaylandShellHandler for State {
+     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+         &mut self.common.xwayland_shell_state
+     }
++
++    // MapNotify can arrive before the first Wayland buffer is associated.
++    fn surface_associated(&mut self, _xwm: XwmId, _surface: WlSurface, window: X11Surface) {
++        crate::xwayland::menu_paint::prepare(&window, &self.common.event_loop_handle);
++    }
+ }
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -20,7 +20,7 @@
+             wayland::{
+                 SurfaceRenderElement,
+                 blur_effect::BlurShaders,
+-                clipped_surface::{CLIPPING_SHADER, ClippingShader},
++                clipped_surface::{CLIPPING_SHADER, ClippingShader, MenuShader},
+                 push_render_elements_from_surface_tree,
+             },
+         },
+@@ -424,15 +424,19 @@
+             UniformName::new("color_mode", UniformType::_1f),
+         ],
+     )?;
+-    let clipping_shader = renderer.compile_custom_texture_shader(
+-        CLIPPING_SHADER,
+-        &[
+-            UniformName::new("geo_size", UniformType::_2f),
+-            UniformName::new("corner_radius", UniformType::_4f),
+-            UniformName::new("input_to_geo", UniformType::Matrix3x3),
+-            UniformName::new("noise", UniformType::_1f),
+-        ],
+-    )?;
++    let clipping_uniforms = [
++        UniformName::new("geo_size", UniformType::_2f),
++        UniformName::new("corner_radius", UniformType::_4f),
++        UniformName::new("input_to_geo", UniformType::Matrix3x3),
++        UniformName::new("noise", UniformType::_1f),
++    ];
++    let clipping_shader =
++        renderer.compile_custom_texture_shader(CLIPPING_SHADER, &clipping_uniforms)?;
++    // Keep normal windows and blur passes on the unmodified program.
++    let menu_shader = renderer.compile_custom_texture_shader(
++        &CLIPPING_SHADER.replacen("//_DEFINES_", "#define MENU_PAINT\n//_DEFINES_", 1),
++        &clipping_uniforms,
++    );
+     let shadow_shader = renderer.compile_custom_pixel_shader(
+         SHADOW_SHADER,
+         &[
+@@ -449,6 +453,14 @@
+     let blur_shaders = BlurShaders::compile(renderer)?;
+ 
+     let egl_context = renderer.egl_context();
++    match menu_shader {
++        Ok(program) => {
++            egl_context
++                .user_data()
++                .insert_if_missing(|| MenuShader(program));
++        }
++        Err(err) => tracing::warn!("Menu paint filter unavailable: {err}"),
++    }
+     egl_context
+         .user_data()
+         .insert_if_missing(|| IndicatorShader(outline_shader));
+--- a/src/backend/render/wayland/mod.rs
++++ b/src/backend/render/wayland/mod.rs
+@@ -98,13 +98,20 @@
+                                 radii,
+                                 blur_strength,
+                             );
+-                            let elem: SurfaceRenderElement<R> = if radii.iter().any(|r| *r != 0)
++                            let menu_paint = crate::xwayland::menu_paint::active(states);
++                            let clip = radii.iter().any(|r| *r != 0)
+                                 && should_clip
+                                 && ClippedSurfaceRenderElement::will_clip(
+                                     &surface, scale, geometry, radii,
+-                                ) {
++                                );
++                            let elem: SurfaceRenderElement<R> = if clip || menu_paint {
+                                 ClippedSurfaceRenderElement::new(
+-                                    renderer, surface, scale, geometry, radii,
++                                    renderer,
++                                    surface,
++                                    scale,
++                                    geometry,
++                                    if clip { radii } else { [0; 4] },
++                                    menu_paint,
+                                 )
+                                 .into()
+                             } else {
+--- a/src/backend/render/wayland/clipped_surface.rs
++++ b/src/backend/render/wayland/clipped_surface.rs
+@@ -21,6 +21,7 @@
+ 
+ pub static CLIPPING_SHADER: &str = include_str!("../shaders/clipped_surface.frag");
+ pub struct ClippingShader(pub GlesTexProgram);
++pub struct MenuShader(pub GlesTexProgram);
+ 
+ impl ClippingShader {
+     pub fn get<R: AsGlowRenderer>(renderer: &R) -> GlesTexProgram {
+@@ -38,6 +39,7 @@
+ pub struct ClippedSurfaceRenderElement<R: Renderer> {
+     inner: WaylandSurfaceRenderElement<R>,
+     program: GlesTexProgram,
++    menu_paint: bool,
+     radius: [u8; 4],
+     geometry: Rectangle<f64, Logical>,
+     uniforms: Vec<Uniform<'static>>,
+@@ -53,6 +55,7 @@
+         scale: Scale<f64>,
+         geometry: Rectangle<f64, Logical>,
+         radius: [u8; 4],
++        menu_paint: bool,
+     ) -> Self
+     where
+         R: AsGlowRenderer,
+@@ -115,9 +118,19 @@
+             Uniform::new("noise", UniformValue::_1f(0.0)),
+         ];
+ 
++        let menu_program = if menu_paint {
++            Borrow::<GlesRenderer>::borrow(renderer.glow_renderer())
++                .egl_context()
++                .user_data()
++                .get::<MenuShader>()
++                .map(|p| p.0.clone())
++        } else {
++            None
++        };
+         Self {
+             inner: elem,
+-            program: ClippingShader::get(renderer),
++            menu_paint: menu_program.is_some(),
++            program: menu_program.unwrap_or_else(|| ClippingShader::get(renderer)),
+             radius,
+             geometry,
+             uniforms,
+@@ -181,7 +194,15 @@
+     }
+ 
+     fn current_commit(&self) -> CommitCounter {
+-        self.inner.current_commit()
++        let commit = self.inner.current_commit();
++        if self.menu_paint {
++            // Keep the surface ID for callbacks, but distinguish filtered
++            // content so expiry forces full damage without another commit.
++            let n = commit.distance(Some(CommitCounter::default())).unwrap_or(0);
++            (n ^ (1usize << (usize::BITS - 1))).into()
++        } else {
++            commit
++        }
+     }
+ 
+     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+@@ -201,6 +222,14 @@
+         scale: Scale<f64>,
+         commit: Option<CommitCounter>,
+     ) -> DamageSet<i32, Physical> {
++        if self.menu_paint {
++            // Partial updates can change the result for the entire menu.
++            return if commit == Some(self.current_commit()) {
++                DamageSet::default()
++            } else {
++                DamageSet::from_slice(&[Rectangle::from_size(self.geometry(scale).size)])
++            };
++        }
+         // FIXME: radius changes need to cause damage.
+         let damage = self.inner.damage_since(scale, commit);
+ 
+@@ -214,6 +243,10 @@
+     }
+ 
+     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
++        if self.menu_paint {
++            // The shader may reveal the window below, even with an XRGB buffer.
++            return OpaqueRegions::default();
++        }
+         let regions = self.inner.opaque_regions(scale);
+ 
+         // Intersect with geometry, since we're clipping by it.
+--- a/src/backend/render/shaders/clipped_surface.frag
++++ b/src/backend/render/shaders/clipped_surface.frag
+@@ -58,6 +58,32 @@
+     return fract((p3.x + p3.y) * p3.z);
+ }
+ 
++#if defined(MENU_PAINT)
++// Test only opaque extreme clears. Sample in the interior: rounded client
++// corners may already be transparent. No CPU readback or saved pixel data.
++bool same_clear(vec2 uv, vec3 rgb) {
++    vec4 c = texture2D(tex, uv);
++    #if !defined(NO_ALPHA)
++    if (c.a < 1.0) return false;
++    #endif
++    return all(equal(c.rgb, rgb));
++}
++
++bool menu_clear(vec4 c) {
++    if (c.a < 1.0 || !(all(equal(c.rgb, vec3(0.0))) || all(equal(c.rgb, vec3(1.0))))) {
++        return false;
++    }
++    return same_clear(vec2(0.50, 0.50), c.rgb)
++        && same_clear(vec2(0.18, 0.12), c.rgb)
++        && same_clear(vec2(0.80, 0.86), c.rgb)
++        && same_clear(vec2(0.35, 0.55), c.rgb)
++        && same_clear(vec2(0.16, 0.80), c.rgb)
++        && same_clear(vec2(0.78, 0.20), c.rgb)
++        && same_clear(vec2(0.25, 0.34), c.rgb)
++        && same_clear(vec2(0.63, 0.69), c.rgb);
++}
++#endif
++
+ void main() {
+     if (alpha <= 0.0) {
+         discard;
+@@ -70,6 +96,12 @@
+     if (color.a <= 0.0) {
+         discard;
+     }
++
++    #if defined(MENU_PAINT)
++    if (menu_clear(color)) {
++        discard;
++    }
++    #endif
+ 
+     vec3 coords_geo = input_to_geo * vec3(v_coords, 1.0);
+     if (coords_geo.x < 0.0 || 1.0 < coords_geo.x || coords_geo.y < 0.0 || 1.0 < coords_geo.y) {

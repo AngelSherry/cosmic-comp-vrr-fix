@@ -1,0 +1,63 @@
+--- a/src/xwayland/xwm/mod.rs
++++ b/src/xwayland/xwm/mod.rs
+@@ -228,6 +228,7 @@
+             _NET_WM_NAME,
+             _NET_WM_MOVERESIZE,
+             _NET_WM_PID,
++            _COSMIC_WINE_TRAY_MENU_V1,
+             _NET_WM_WINDOW_OPACITY,
+             _NET_WM_WINDOW_TYPE,
+             _NET_WM_WINDOW_TYPE_COMBO,
+@@ -1909,6 +1910,7 @@
+                     )?;
+                     if !surface.is_override_redirect() {
+                         let mut state = surface.state.lock().unwrap();
++                        state.cosmic_tray_menu = false;
+                         conn.reparent_window(
+                             n.window,
+                             xwm.screen.root,
+--- a/src/xwayland/xwm/surface.rs
++++ b/src/xwayland/xwm/surface.rs
+@@ -159,6 +159,7 @@
+     instance: String,
+     startup_id: Option<String>,
+     pid: Option<u32>,
++    pub(super) cosmic_tray_menu: bool,
+     protocols: Protocols,
+     hints: Option<WmHints>,
+     normal_hints: Option<WmSizeHints>,
+@@ -367,6 +368,7 @@
+                 instance: String::from(""),
+                 startup_id: None,
+                 pid: None,
++                cosmic_tray_menu: false,
+                 protocols: Vec::new(),
+                 hints: None,
+                 normal_hints: None,
+@@ -1097,6 +1099,11 @@
+         self.state.lock().unwrap().startup_id.clone()
+     }
+ 
++    /// Post-map tray hint for this mapping. Never an authorization to focus a window.
++    pub fn is_cosmic_tray_menu(&self) -> bool {
++        self.state.lock().unwrap().cosmic_tray_menu
++    }
++
+     /// Returns the PID of the underlying X11 window
+     pub fn pid(&self) -> Option<u32> {
+         self.state.lock().unwrap().pid
+@@ -1595,6 +1602,14 @@
+             atom if atom == self.atoms._NET_STARTUP_ID => {
+                 self.update_startup_id()?;
+                 Ok(Some(WmWindowProperty::StartupId))
++            }
++            atom if atom == self.atoms._COSMIC_WINE_TRAY_MENU_V1 => {
++                // The helper tags a viewable popup, sometimes after its type changes.
++                // Do not query arbitrary windows in the input or render hot paths.
++                let tagged = self.read_window_property_u32(atom)? == Some(self.window);
++                let mut state = self.state.lock().unwrap();
++                state.cosmic_tray_menu = tagged && state.mapped_onto.is_some();
++                Ok(None)
+             }
+             atom if atom == self.atoms._NET_WM_PID => {
+                 self.update_pid()?;

@@ -17,6 +17,36 @@ def require(ok, msg):
         raise ValueError(msg)
 
 
+# Never cut the two known build prefixes in half at either end of an
+# inspection window. A truncated Cargo path looks like a personal /home/.
+CARGO_HOME = b'/usr/src/build/home/.cargo/'
+RUNNER_WORK = b'/home/runner/work/'
+
+
+def inspection_windows(stream, block_size=1024 * 1024):
+    paths = (CARGO_HOME, RUNNER_WORK)
+    lookahead = max(map(len, paths))
+
+    def boundary(buf, pos):
+        for path in paths:
+            start = buf.find(path, pos - len(path) + 1, pos + len(path) - 1)
+            if start >= 0:
+                return start
+        return pos
+
+    data = b''
+    while part := stream.read(block_size):
+        data += part
+        if len(data) <= 512:
+            continue
+        end = boundary(data, len(data) - lookahead)
+        yield data[:end]
+        # Retain at least the original 256-byte overlap for all other checks.
+        data = data[boundary(data, end - 256):]
+    if data:
+        yield data
+
+
 def audit(pkg, recipe, root):
     name = pwd.getpwuid(os.getuid()).pw_name
     host = socket.gethostname().split('.')[0]
@@ -33,8 +63,8 @@ def audit(pkg, recipe, root):
         nonlocal runner
         lower = data.lower()
         require(not any(t in lower for t in terms), 'Local identifier: ' + member)
-        require(not suspect.search(data.replace(b'/usr/src/build/home/.cargo/', b'/cargo/')), 'Check path or credential marker: ' + member)
-        runner += data.count(b'/home/runner/work/')
+        require(not suspect.search(data.replace(CARGO_HOME, b'/cargo/')), 'Check path or credential marker: ' + member)
+        runner += data.count(RUNNER_WORK)
 
     with subprocess.Popen(['zstd', '-qdc', '--', str(pkg)], stdout=subprocess.PIPE) as proc:
         with tarfile.open(fileobj=proc.stdout, mode='r|') as archive:
@@ -56,10 +86,8 @@ def audit(pkg, recipe, root):
                         info[rel] = data.decode().splitlines()
                     scan(data, rel)
                 else:
-                    tail = b''
-                    while part := f.read(1024 * 1024):
-                        scan(tail + part, rel)
-                        tail = part[-256:]
+                    for window in inspection_windows(f):
+                        scan(window, rel)
         proc.stdout.read()
         require(proc.wait() == 0, 'zstd integrity failure')
     require('.MTREE' in members and len(info) == 2, 'Missing metadata')

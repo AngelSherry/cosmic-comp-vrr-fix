@@ -1,0 +1,420 @@
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -235,6 +235,18 @@
+         }
+ 
+         use smithay::backend::input::Event;
++        if matches!(
++            &event,
++            InputEvent::Keyboard { .. }
++                | InputEvent::PointerAxis { .. }
++                | InputEvent::TouchDown { .. }
++                | InputEvent::GestureSwipeBegin { .. }
++                | InputEvent::GesturePinchBegin { .. }
++                | InputEvent::TabletToolTip { .. }
++                | InputEvent::DeviceRemoved { .. }
++        ) {
++            crate::xwayland::dismissal::cancel(self);
++        }
+         match event {
+             InputEvent::DeviceAdded { device } => {
+                 let shell = self.common.shell.read();
+@@ -923,6 +935,7 @@
+ 
+                 let mut pass_event = !seat.supressed_buttons().remove(&backend_id, button);
+                 if event.state() == ButtonState::Pressed {
++                    crate::xwayland::dismissal::cancel(self);
+                     // change the keyboard focus unless the pointer is grabbed
+                     // We test for any matching surface type here but always use the root
+                     // (in case of a window the toplevel) surface for the focus.
+@@ -941,6 +954,11 @@
+                             seat.get_pointer().unwrap().current_focus(),
+                             Some(PointerFocusTarget::ResizeFork(_))
+                         );
++                        if pass_event && !on_resize_fork && !self.source_modifiers(&backend_id, &seat).logo {
++                            crate::xwayland::dismissal::press(
++                                self, &seat, serial, current_focus.as_ref(), under.as_ref(),
++                            );
++                        }
+                         if let Some(target) = under.filter(|_| !on_resize_fork) {
+                             let modifiers = self.source_modifiers(&backend_id, &seat);
+                             if let Some(surface) = target.toplevel().map(Cow::into_owned)
+--- a/src/xwayland.rs
++++ b/src/xwayland.rs
+@@ -1,3 +1,4 @@
++pub(crate) mod dismissal;
+ pub(crate) mod popup;
+ mod workarea;
+ 
+@@ -77,6 +78,7 @@
+     pub primary_selection_dirty: Option<Vec<String>>,
+     pub xrdb_thread: Sender<(String, u32)>,
+     workareas: Option<workarea::Areas>,
++    pub(crate) dismissal: Option<dismissal::Dismissal>,
+ }
+ 
+ fn xrdb_thread(rx: Receiver<(String, u32)>, display: u32) {
+@@ -161,6 +163,7 @@
+                         primary_selection_dirty: None,
+                         xrdb_thread: tx,
+                         workareas: None,
++                        dismissal: None,
+                     });
+ 
+                     let wm = match X11Wm::start_wm(
+@@ -802,9 +805,12 @@
+ 
+     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+-    fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
++    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
++        dismissal::closed(self, &window);
++    }
+ 
+     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
++        dismissal::mapped(self, &window);
+         if let Err(err) = window.set_mapped(true) {
+             warn!(?window, ?err, "Failed to send Xwayland Mapped-Event",);
+         }
+@@ -902,6 +908,7 @@
+     }
+ 
+     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
++        dismissal::closed(self, &window);
+         let mut shell = self.common.shell.write();
+         if window.is_override_redirect() {
+             shell.override_redirect_windows.retain(|or| or != &window);
+@@ -1311,6 +1318,10 @@
+         _timestamp: u32,
+         _currently_active_window: Option<X11Surface>,
+     ) {
++        // Check before activate_surface can unminimize, switch workspaces or raise.
++        if dismissal::consume(self, &window) {
++            return;
++        }
+         if let Some(surface) = window.wl_surface() {
+             self.activate_surface(&surface, None);
+         }
+--- a/src/xwayland/popup.rs
++++ b/src/xwayland/popup.rs
+@@ -9,7 +9,7 @@
+     xwayland::{X11Surface, xwm::WmWindowType},
+ };
+ 
+-pub(super) fn positioned(window: &X11Surface) -> bool {
++pub(crate) fn positioned(window: &X11Surface) -> bool {
+     if window.is_override_redirect()
+         || window.is_modal()
+         || window.is_maximized()
+--- /dev/null
++++ b/src/xwayland/dismissal.rs
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Ignore one stale X11 activation caused by dismissing a managed menu.
++//! This is not a focus policy for other X11 windows or xdg_activation.
++use super::popup;
++use crate::{
++    shell::focus::target::{KeyboardFocusTarget, PointerFocusTarget},
++    utils::prelude::*,
++    wayland::protocols::workspace::WorkspaceHandle,
++};
++use smithay::{
++    desktop::{WindowSurfaceType, layer_map_for_output},
++    input::Seat,
++    reexports::wayland_server::{Resource, backend::ObjectId},
++    utils::Serial,
++    wayland::shell::wlr_layer::Layer,
++    xwayland::{
++        X11Surface,
++        xwm::{WmWindowType, XwmId},
++    },
++};
++use std::time::{Duration, Instant};
++
++const PRESS_WINDOW: Duration = Duration::from_millis(160);
++const CLOSE_WINDOW: Duration = Duration::from_millis(80);
++
++#[derive(Debug)]
++pub(crate) struct Dismissal {
++    seat: usize,
++    serial: Serial,
++    workspace: WorkspaceHandle,
++    xwm: XwmId,
++    menu: u32,
++    pid: u32,
++    owner: u32,
++    instance: ObjectId,
++    pressed: Instant,
++    closed: Option<Instant>,
++}
++
++fn normal(w: &X11Surface) -> bool {
++    w.is_mapped()
++        && !w.is_override_redirect()
++        && !w.is_hidden()
++        && !w.is_modal()
++        && !w.is_skip_taskbar()
++        && w.window_type() == Some(WmWindowType::Normal)
++}
++
++// Some Wine menus are fixed, transient DIALOGs. For them, follow only the
++// actual transient chain. A tray popup can lack a parent: require the helper's
++// per-mapping marker and an unambiguous, already mapped normal sibling.
++fn owner(shell: &Shell, menu: &X11Surface, pid: u32) -> Option<X11Surface> {
++    let tray = match menu.window_type()? {
++        WmWindowType::PopupMenu if menu.is_cosmic_tray_menu() && menu.is_skip_taskbar() => true,
++        WmWindowType::Dialog if menu.is_transient_for().is_some() => false,
++        _ => return None,
++    };
++    if !popup::positioned(menu) || menu.get_client_pid().ok()? != pid {
++        return None;
++    }
++    let windows = || {
++        shell
++            .mapped()
++            .filter(|m| !m.is_minimized())
++            .flat_map(|m| m.windows().filter_map(|(s, _)| s.x11_surface().cloned()))
++            .filter(|w| w.xwm_id() == menu.xwm_id() && w.pid() == Some(pid))
++    };
++    if tray {
++        let mut candidates = windows().filter(normal);
++        let candidate = candidates.next()?;
++        return candidates.next().is_none().then_some(candidate);
++    }
++    let mut parent = menu.is_transient_for()?;
++    // Bound traversal for broken or cyclic client metadata.
++    for _ in 0..8 {
++        let w = windows().find(|w| w.window_id() == parent)?;
++        if normal(&w) {
++            return Some(w);
++        }
++        if !popup::positioned(&w) {
++            return None;
++        }
++        parent = w.is_transient_for()?;
++    }
++    None
++}
++
++pub(crate) fn cancel(state: &mut State) {
++    if let Some(x) = state.common.xwayland_state.as_mut() {
++        x.dismissal = None;
++    }
++}
++
++pub(crate) fn press(
++    state: &mut State,
++    seat: &Seat<State>,
++    serial: Serial,
++    focus: Option<&KeyboardFocusTarget>,
++    hit: Option<&KeyboardFocusTarget>,
++) {
++    let Some(menu) = focus.and_then(KeyboardFocusTarget::x11_surface) else {
++        return;
++    };
++    let (Some(pid), Some(xwm)) = (menu.pid().filter(|p| *p != 0), menu.xwm_id()) else {
++        return;
++    };
++    let output = seat.active_output();
++    let blank = match hit {
++        Some(KeyboardFocusTarget::Element(_) | KeyboardFocusTarget::Fullscreen(_)) => {
++            if hit
++                .and_then(KeyboardFocusTarget::x11_surface)
++                .is_some_and(|w| {
++                    w.window_id() == menu.window_id() || w.pid().is_none_or(|p| p == pid)
++                })
++            {
++                return;
++            }
++            false
++        }
++        Some(KeyboardFocusTarget::LayerSurface(layer)) if layer.layer() == Layer::Background => {
++            false
++        }
++        None => {
++            // Non-interactive panel and Dock layers also have no keyboard
++            // target. A click on those is NOT a click on empty wallpaper.
++            let Some(pointer) = seat.get_pointer() else {
++                return;
++            };
++            match pointer.current_focus() {
++                None => true,
++                Some(PointerFocusTarget::WlSurface { surface, .. })
++                    if layer_map_for_output(&output)
++                        .layer_for_surface(&surface, WindowSurfaceType::ALL)
++                        .is_some_and(|l| l.layer() == Layer::Background) =>
++                {
++                    true
++                }
++                _ => return,
++            }
++        }
++        _ => return,
++    };
++    let shell = state.common.shell.read();
++    let Some(ws) = shell.active_space(&output) else {
++        return;
++    };
++    let Some(target) = owner(&shell, &menu, pid) else {
++        return;
++    };
++    let Some(surface) = target.wl_surface() else {
++        return;
++    };
++    let Some(x) = state.common.xwayland_state.as_mut() else {
++        return;
++    };
++    x.dismissal = Some(Dismissal {
++        seat: seat.id(),
++        serial,
++        workspace: ws.handle,
++        xwm,
++        menu: menu.window_id(),
++        pid,
++        owner: target.window_id(),
++        instance: surface.id(),
++        pressed: Instant::now(),
++        closed: None,
++    });
++    drop(shell);
++    // No recipient exists to take focus on the empty desktop. Give the
++    // focused menu its normal FocusOut; never synthesize or consume a button.
++    if blank {
++        // refresh_focus would otherwise immediately give the menu FocusIn
++        // again before the client can unmap it. Retire only this standalone
++        // entry, on this seat's current workspace; leave the rest of the
++        // focus order (and any window stack) alone.
++        if let Some(KeyboardFocusTarget::Element(mapped)) = focus
++            && mapped.is_window()
++            && let Some(ws) = state.common.shell.write().active_space_mut(&output)
++        {
++            ws.focus_stack.get_mut(seat).remove(mapped);
++        }
++        Shell::set_focus(state, None, seat, Some(serial), false);
++    }
++}
++
++pub(crate) fn mapped(state: &mut State, window: &X11Surface) {
++    if let Some(x) = state.common.xwayland_state.as_mut()
++        && x.dismissal.as_ref().is_some_and(|p| {
++            window.xwm_id() == Some(p.xwm)
++                && (window.window_id() == p.menu
++                    || window.window_id() == p.owner
++                    || window.pid() == Some(p.pid))
++        })
++    {
++        x.dismissal = None;
++    }
++}
++
++pub(crate) fn closed(state: &mut State, window: &X11Surface) {
++    let Some(x) = state.common.xwayland_state.as_mut() else {
++        return;
++    };
++    let Some(p) = x.dismissal.as_mut() else {
++        return;
++    };
++    if window.xwm_id() != Some(p.xwm) {
++        return;
++    }
++    if window.window_id() == p.owner || p.pressed.elapsed() > PRESS_WINDOW {
++        x.dismissal = None;
++    } else if window.window_id() == p.menu {
++        // Destroy often follows Unmap. Never extend the original deadline.
++        p.closed.get_or_insert_with(Instant::now);
++    }
++}
++
++fn timely(pressed: Instant, closed: Option<Instant>, now: Instant) -> bool {
++    now.duration_since(pressed) <= PRESS_WINDOW
++        && closed.is_some_and(|t| now.duration_since(t) <= CLOSE_WINDOW)
++}
++
++pub(crate) fn consume(state: &mut State, window: &X11Surface) -> bool {
++    let Some(p) = state
++        .common
++        .xwayland_state
++        .as_mut()
++        .and_then(|x| x.dismissal.take())
++    else {
++        return false;
++    };
++    let shell = state.common.shell.read();
++    let seat = shell.seats.last_active();
++    let suppress = timely(p.pressed, p.closed, Instant::now())
++        && p.seat == seat.id()
++        && shell
++            .active_space(&seat.active_output())
++            .is_some_and(|w| w.handle == p.workspace)
++        && window.xwm_id() == Some(p.xwm)
++        && window.window_id() == p.owner
++        && window.pid() == Some(p.pid)
++        && window.wl_surface().is_some_and(|s| s.id() == p.instance)
++        && normal(window)
++        && window.get_client_pid().ok() == Some(p.pid);
++    tracing::trace!(serial = ?p.serial, suppress, "managed menu dismissal");
++    suppress
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn activation_requires_both_a_recent_press_and_a_recent_close() {
++        let press = Instant::now();
++        let ms = |n| press + Duration::from_millis(n);
++        assert!(!timely(press, None, ms(11)));
++        assert!(timely(press, Some(ms(4)), ms(11)));
++        assert!(timely(press, Some(ms(80)), ms(160)));
++        assert!(!timely(press, Some(ms(4)), ms(85)));
++        assert!(!timely(press, Some(ms(159)), ms(161)));
++    }
++}
+--- a/src/shell/element/mod.rs
++++ b/src/shell/element/mod.rs
+@@ -523,7 +523,7 @@
+ 
+     /// Cosmetic only: never use client-supplied window metadata to change input or stacking.
+     pub(crate) fn draws_focus_outline(&self) -> bool {
+-        !matches!(&self.element, CosmicMappedInternal::Window(w) if w.surface().is_codex_pet_overlay())
++        !matches!(&self.element, CosmicMappedInternal::Window(w) if w.surface().omit_compositor_frame())
+     }
+ 
+     pub fn is_window(&self) -> bool {
+--- a/src/shell/element/window.rs
++++ b/src/shell/element/window.rs
+@@ -407,7 +407,7 @@
+                 p.appearance_conf.clip_floating_windows || has_ssd
+             };
+ 
+-            if !should_draw_shadow || p.window.is_codex_pet_overlay() {
++            if !should_draw_shadow || p.window.omit_compositor_frame() {
+                 return None;
+             }
+             let mut radii = p
+@@ -506,7 +506,7 @@
+         let (mut geo, border_color) = self.0.with_program(|p| {
+             (
+                 SpaceElement::geometry(&p.window).to_f64(),
+-                ((has_ssd || clip) && !is_maximized && !p.window.is_codex_pet_overlay())
++                ((has_ssd || clip) && !is_maximized && !p.window.omit_compositor_frame())
+                     .then(|| p.theme.cosmic().bg_divider()),
+             )
+         });
+--- a/src/shell/element/surface.rs
++++ b/src/shell/element/surface.rs
+@@ -212,6 +212,13 @@
+ struct GlobalGeometry(Mutex<Option<Rectangle<i32, Global>>>);
+ 
+ impl CosmicSurface {
++    // Managed X11 menus provide their own edges and may have transparent
++    // padding. Re-evaluate cached XWM hints on redraw (type can change late).
++    pub(super) fn omit_compositor_frame(&self) -> bool {
++        self.is_codex_pet_overlay()
++            || self.x11_surface().is_some_and(crate::xwayland::popup::positioned)
++    }
++
+     /// Match the native standalone pet by xdg metadata, without allocating on the render path.
+     pub(super) fn is_codex_pet_overlay(&self) -> bool {
+         let Some(top) = self.0.toplevel() else {

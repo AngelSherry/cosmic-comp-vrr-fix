@@ -1,0 +1,367 @@
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -432,11 +432,13 @@
+     ];
+     let clipping_shader =
+         renderer.compile_custom_texture_shader(CLIPPING_SHADER, &clipping_uniforms)?;
+     // Keep normal windows and blur passes on the unmodified program.
++    let mut menu_uniforms = Vec::from(clipping_uniforms);
++    menu_uniforms.push(UniformName::new("growth_origin", UniformType::_2f));
+     let menu_shader = renderer.compile_custom_texture_shader(
+         &CLIPPING_SHADER.replacen("//_DEFINES_", "#define MENU_PAINT\n//_DEFINES_", 1),
+-        &clipping_uniforms,
++        &menu_uniforms,
+     );
+     let shadow_shader = renderer.compile_custom_pixel_shader(
+         SHADOW_SHADER,
+         &[
+--- a/src/backend/render/shaders/clipped_surface.frag
++++ b/src/backend/render/shaders/clipped_surface.frag
+@@ -58,30 +58,59 @@
+     return fract((p3.x + p3.y) * p3.z);
+ }
+ 
+ #if defined(MENU_PAINT)
+-// Test only opaque extreme clears. Sample in the interior: rounded client
+-// corners may already be transparent. No CPU readback or saved pixel data.
+-bool same_clear(vec2 uv, vec3 rgb) {
+-    vec4 c = texture2D(tex, uv);
++uniform vec2 growth_origin;
++
++// A resize may expose a black allocation, the white client clear and a
++// trailing strip of the old menu in the same texture. Decide once for the
++// whole surface, not per colour: discarding just one leaves a detached strip.
++bool extreme(vec4 c) {
+     #if !defined(NO_ALPHA)
+     if (c.a < 1.0) return false;
+     #endif
+-    return all(equal(c.rgb, rgb));
++    return all(equal(c.rgb, c.rrr)) && (c.r == 0.0 || c.r == 1.0);
+ }
+ 
+-bool menu_clear(vec4 c) {
+-    if (c.a < 1.0 || !(all(equal(c.rgb, vec3(0.0))) || all(equal(c.rgb, vec3(1.0))))) {
+-        return false;
++// When a larger X pixmap first appears, the old contents may still be
++// intact and only the newly allocated right/bottom strip has been cleared.
++// Check both sides of the actual old edge, away from the rounded corners.
++bool menu_clear() {
++    float edge = min(growth_origin.x, growth_origin.y);
++    if (edge < 1.0) {
++        // For two-axis growth check the larger exposed band. Keep both
++        // comparison points within the extent of the old image.
++        vec2 axis = growth_origin.x <= growth_origin.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
++        vec2 along = axis.yx * growth_origin;
++        vec2 step_uv = axis * min(0.5 * (1.0 - edge), 2.0 / max(dot(geo_size, axis), 1.0));
++        vec2 p = axis * edge + along * 0.23;
++        vec2 q = axis * edge + along * 0.72;
++        vec4 outer = texture2D(tex, p + step_uv);
++        if (extreme(outer) && all(equal(outer, texture2D(tex, q + step_uv)))
++            && !extreme(texture2D(tex, p - step_uv))
++            && !extreme(texture2D(tex, q - step_uv))) return true;
+     }
+-    return same_clear(vec2(0.50, 0.50), c.rgb)
+-        && same_clear(vec2(0.18, 0.12), c.rgb)
+-        && same_clear(vec2(0.80, 0.86), c.rgb)
+-        && same_clear(vec2(0.35, 0.55), c.rgb)
+-        && same_clear(vec2(0.16, 0.80), c.rgb)
+-        && same_clear(vec2(0.78, 0.20), c.rgb)
+-        && same_clear(vec2(0.25, 0.34), c.rgb)
+-        && same_clear(vec2(0.63, 0.69), c.rgb);
++
++    // Test the centre first. Accept a filtered black/white boundary but
++    // reject a thin stroke between two equal samples on a contrasting menu.
++    vec4 m = texture2D(tex, vec2(0.50));
++    #if !defined(NO_ALPHA)
++    if (m.a < 1.0) return false;
++    #endif
++    if (!all(equal(m.rgb, m.rrr))) return false;
++    vec2 d = min(vec2(0.035), vec2(5.0) / max(geo_size, vec2(1.0)));
++    vec4 a = texture2D(tex, vec2(0.50) - d);
++    vec4 b = texture2D(tex, vec2(0.50) + d);
++    if (!extreme(a) || !extreme(b) || (a.r == b.r && m.r != a.r)) return false;
++
++    // The old and new rectangles share the leading corner. Require a
++    // broad blank area extending either across or down the menu.
++    return extreme(texture2D(tex, vec2(0.18, 0.12)))
++        && extreme(texture2D(tex, vec2(0.25, 0.34)))
++        && ((extreme(texture2D(tex, vec2(0.78, 0.20)))
++            && extreme(texture2D(tex, vec2(0.82, 0.61))))
++            || (extreme(texture2D(tex, vec2(0.16, 0.80)))
++            && extreme(texture2D(tex, vec2(0.48, 0.82)))));
+ }
+ #endif
+ 
+ void main() {
+@@ -97,9 +126,9 @@
+         discard;
+     }
+ 
+     #if defined(MENU_PAINT)
+-    if (menu_clear(color)) {
++    if (menu_clear()) {
+         discard;
+     }
+     #endif
+ 
+--- a/src/backend/render/wayland/clipped_surface.rs
++++ b/src/backend/render/wayland/clipped_surface.rs
+@@ -54,9 +54,9 @@
+         elem: WaylandSurfaceRenderElement<R>,
+         scale: Scale<f64>,
+         geometry: Rectangle<f64, Logical>,
+         radius: [u8; 4],
+-        menu_paint: bool,
++        menu_paint: Option<(f32, f32)>,
+     ) -> Self
+     where
+         R: AsGlowRenderer,
+     {
+@@ -96,9 +96,9 @@
+         let input_to_geo = Mat3::from(
+             transform_matrix * geo_scale * geo_translation * buf_scale * buf_translation,
+         );
+ 
+-        let uniforms = vec![
++        let mut uniforms = vec![
+             Uniform::new("geo_size", (geometry.size.w as f32, geometry.size.h as f32)),
+             Uniform::new(
+                 "corner_radius",
+                 [
+@@ -117,17 +117,18 @@
+             ),
+             Uniform::new("noise", UniformValue::_1f(0.0)),
+         ];
+ 
+-        let menu_program = if menu_paint {
++        let menu_program = menu_paint.and_then(|origin| {
+             Borrow::<GlesRenderer>::borrow(renderer.glow_renderer())
+                 .egl_context()
+                 .user_data()
+                 .get::<MenuShader>()
+-                .map(|p| p.0.clone())
+-        } else {
+-            None
+-        };
++                .map(|p| {
++                    uniforms.push(Uniform::new("growth_origin", origin));
++                    p.0.clone()
++                })
++        });
+         Self {
+             inner: elem,
+             menu_paint: menu_program.is_some(),
+             program: menu_program.unwrap_or_else(|| ClippingShader::get(renderer)),
+--- a/src/backend/render/wayland/mod.rs
++++ b/src/backend/render/wayland/mod.rs
+@@ -97,15 +97,16 @@
+                                 scale.x,
+                                 radii,
+                                 blur_strength,
+                             );
+-                            let menu_paint = crate::xwayland::menu_paint::active(states);
++                            let menu_paint =
++                                crate::xwayland::menu_paint::filter(states, surface.buffer_size());
+                             let clip = radii.iter().any(|r| *r != 0)
+                                 && should_clip
+                                 && ClippedSurfaceRenderElement::will_clip(
+                                     &surface, scale, geometry, radii,
+                                 );
+-                            let elem: SurfaceRenderElement<R> = if clip || menu_paint {
++                            let elem: SurfaceRenderElement<R> = if clip || menu_paint.is_some() {
+                                 ClippedSurfaceRenderElement::new(
+                                     renderer,
+                                     surface,
+                                     scale,
+--- a/src/xwayland/menu_paint.rs
++++ b/src/xwayland/menu_paint.rs
+@@ -13,9 +13,9 @@
+ };
+ use smithay::{
+     backend::renderer::utils::RendererSurfaceStateUserData,
+     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+-    utils::Rectangle,
++    utils::{Logical, Rectangle, Size},
+     wayland::compositor::{
+         Damage, SurfaceAttributes, SurfaceData, add_post_commit_hook, with_states,
+     },
+     xwayland::{X11Surface, xwm::WmWindowType},
+@@ -32,8 +32,9 @@
+ 
+ #[derive(Default)]
+ struct Transition {
+     mapped: bool,
++    previous: Option<Size<i32, Logical>>,
+     last_damage: Option<Instant>,
+     deadline: Option<Instant>,
+ }
+ 
+@@ -59,13 +60,24 @@
+ }
+ 
+ type Paint = Mutex<Transition>;
+ 
+-pub(crate) fn active(states: &SurfaceData) -> bool {
+-    states
+-        .data_map
+-        .get::<Paint>()
+-        .is_some_and(|paint| paint.lock().unwrap().active(Instant::now()))
++// In normalized texture coordinates, 1.0 means there is no newly exposed
++// band along this axis. Ignore single-pixel scale rounding.
++fn growth_origin(previous: i32, current: i32) -> f32 {
++    if previous > 0 && current > previous && current - previous > 1 {
++        previous as f32 / current as f32
++    } else {
++        1.0
++    }
++}
++
++pub(crate) fn filter(states: &SurfaceData, size: Size<i32, Logical>) -> Option<(f32, f32)> {
++    let phase = states.data_map.get::<Paint>()?.lock().unwrap();
++    phase.active(Instant::now()).then(|| {
++        let old = phase.previous.unwrap_or(size);
++        (growth_origin(old.w, size.w), growth_origin(old.h, size.h))
++    })
+ }
+ 
+ fn begin(surface: &WlSurface, handle: &LoopHandle<'static, State>, geometry: bool) {
+     let schedule = with_states(surface, |s| {
+@@ -87,8 +99,9 @@
+             if phase.active(Instant::now()) {
+                 return phase.deadline;
+             }
+             phase.deadline = None;
++            phase.previous = None;
+             None
+         });
+         if let Some(t) = next {
+             return TimeoutAction::ToInstant(t);
+@@ -106,8 +119,38 @@
+             }
+         });
+         tracing::warn!("Could not schedule menu repaint: {err}");
+     }
++}
++
++// Xwayland can split a clear into bands or omit the shaped window edges.
++// Only arm the short visual check for damage spanning the interior. Probe
++// each coordinate space separately, without allocating a region per commit.
++fn repaints_interior<K>(
++    size: Option<Size<i32, K>>,
++    damage: impl Iterator<Item = Rectangle<i32, K>>,
++) -> bool {
++    let Some(size) = size.filter(|s| s.w > 0 && s.h > 0) else {
++        return false;
++    };
++    let axis = |n: i32| [n / 5, n / 2, n - 1 - n / 5];
++    let mut covered = 0u16;
++    for rect in damage {
++        if rect.contains_rect(Rectangle::from_size(size)) {
++            return true;
++        }
++        for (row, y) in axis(size.h).into_iter().enumerate() {
++            for (col, x) in axis(size.w).into_iter().enumerate() {
++                if rect.contains((x, y)) {
++                    covered |= 1 << (row * 3 + col);
++                }
++            }
++        }
++        if covered == 0x1ff {
++            return true;
++        }
++    }
++    false
+ }
+ 
+ pub(crate) fn prepare(window: &X11Surface, handle: &LoopHandle<'static, State>) {
+     if window.window_type() != Some(WmWindowType::Dialog) || !super::popup::positioned(window) {
+@@ -119,9 +162,17 @@
+     let first = with_states(&surface, |s| {
+         let first = s
+             .data_map
+             .insert_if_missing_threadsafe::<Paint, _>(Default::default);
+-        s.data_map.get::<Paint>().unwrap().lock().unwrap().mapped = true;
++        // ConfigureRequest precedes the resized buffer. Only keep dimensions,
++        // never a texture or a copy of the previous menu.
++        let previous = s
++            .data_map
++            .get::<RendererSurfaceStateUserData>()
++            .and_then(|data| data.lock().unwrap().buffer_size());
++        let mut phase = s.data_map.get::<Paint>().unwrap().lock().unwrap();
++        phase.previous = if phase.mapped { previous } else { None };
++        phase.mapped = true;
+         first
+     });
+     if first {
+         // Some clients clear the OLD size just before ConfigureRequest.
+@@ -138,20 +189,23 @@
+                         old.buffer_size()
+                             .map(|size| size.to_buffer(old.buffer_scale(), old.buffer_transform())),
+                     )
+                 };
+-                // Partial damage (e.g. highlighting the first item) is not a clear.
+-                s.cached_state
+-                    .get::<SurfaceAttributes>()
+-                    .current()
+-                    .damage
+-                    .iter()
+-                    .any(|d| match d {
+-                        Damage::Surface(r) => surface_size
+-                            .is_some_and(|size| r.contains_rect(Rectangle::from_size(size))),
+-                        Damage::Buffer(r) => buffer_size
+-                            .is_some_and(|size| r.contains_rect(Rectangle::from_size(size))),
+-                    })
++                let mut attrs = s.cached_state.get::<SurfaceAttributes>();
++                let damage = &attrs.current().damage;
++                repaints_interior(
++                    surface_size,
++                    damage.iter().filter_map(|d| match d {
++                        Damage::Surface(r) => Some(*r),
++                        _ => None,
++                    }),
++                ) || repaints_interior(
++                    buffer_size,
++                    damage.iter().filter_map(|d| match d {
++                        Damage::Buffer(r) => Some(*r),
++                        _ => None,
++                    }),
++                )
+             });
+             if repaint {
+                 begin(surface, &state.common.event_loop_handle, false);
+             }
+@@ -172,8 +226,34 @@
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn only_actual_buffer_growth_has_an_exposed_band() {
++        assert_eq!(growth_origin(300, 400), 0.75);
++        assert_eq!(growth_origin(300, 301), 1.0);
++        assert_eq!(growth_origin(300, 300), 1.0);
++        assert_eq!(growth_origin(300, 250), 1.0);
++        assert_eq!(growth_origin(0, 400), 1.0);
++    }
++
++    #[test]
++    fn menu_clear_may_be_split_but_a_highlight_is_not_a_clear() {
++        let size = Some(Size::<i32, ()>::from((300, 500)));
++        let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
++        let top = rect(0, 0, 300, 150);
++        let bottom = rect(0, 150, 300, 350);
++        assert!(repaints_interior(size, [top, bottom].into_iter()));
++        assert!(repaints_interior(size, [rect(2, 2, 296, 496)].into_iter()));
++        assert!(repaints_interior(size, [rect(0, 0, 300, 425)].into_iter()));
++        assert!(!repaints_interior(size, [top].into_iter()));
++        assert!(!repaints_interior(
++            size,
++            [top, rect(0, 390, 300, 110)].into_iter()
++        ));
++        assert!(!repaints_interior(None, [bottom].into_iter()));
++    }
+ 
+     #[test]
+     fn menu_resize_extends_one_deadline_while_continuous_damage_expires() {
+         let mut s = Transition {

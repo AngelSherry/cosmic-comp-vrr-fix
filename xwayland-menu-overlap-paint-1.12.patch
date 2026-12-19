@@ -1,0 +1,212 @@
+--- a/src/backend/render/shaders/clipped_surface.frag
++++ b/src/backend/render/shaders/clipped_surface.frag
+@@ -89,28 +89,34 @@
+             && !extreme(texture2D(tex, p - step_uv))
+             && !extreme(texture2D(tex, q - step_uv))) return true;
+     }
+ 
+-    // Test the centre first. Accept a filtered black/white boundary but
+-    // reject a thin stroke between two equal samples on a contrasting menu.
++    // A smaller menu may clear just its own rectangle *before* the
++    // configure. The old text beside/below it can include the centre.
++    // Require four matching opaque white samples spanning the leading
++    // block and a pair of retained samples beyond it, not a single glyph.
++    vec4 lead = texture2D(tex, vec2(0.06, 0.06));
++    vec4 diag = texture2D(tex, vec2(0.39, 0.24));
++    if (!extreme(lead) || !extreme(diag)) return false;
++    bool wide = extreme(texture2D(tex, vec2(0.82, 0.64)));
++    bool tall = extreme(texture2D(tex, vec2(0.64, 0.82)));
++    if (!wide && !tall) {
++        return lead.r == 1.0 && diag.r == 1.0
++            && all(equal(lead, texture2D(tex, vec2(0.39, 0.06))))
++            && all(equal(lead, texture2D(tex, vec2(0.06, 0.24))));
++    }
++
++    // For full/mixed clears retain the centre check. Accept a filtered
++    // boundary but reject a thin stroke on a high-contrast menu.
+     vec4 m = texture2D(tex, vec2(0.50));
+     #if !defined(NO_ALPHA)
+     if (m.a < 1.0) return false;
+     #endif
+     if (!all(equal(m.rgb, m.rrr))) return false;
+     vec2 d = min(vec2(0.035), vec2(5.0) / max(geo_size, vec2(1.0)));
+     vec4 a = texture2D(tex, vec2(0.50) - d);
+     vec4 b = texture2D(tex, vec2(0.50) + d);
+-    if (!extreme(a) || !extreme(b) || (a.r == b.r && m.r != a.r)) return false;
+-
+-    // The old and new rectangles share the leading corner. Require a
+-    // broad blank area extending either across or down the menu.
+-    return extreme(texture2D(tex, vec2(0.18, 0.12)))
+-        && extreme(texture2D(tex, vec2(0.25, 0.34)))
+-        && ((extreme(texture2D(tex, vec2(0.78, 0.20)))
+-            && extreme(texture2D(tex, vec2(0.82, 0.61))))
+-            || (extreme(texture2D(tex, vec2(0.16, 0.80)))
+-            && extreme(texture2D(tex, vec2(0.48, 0.82)))));
++    return extreme(a) && extreme(b) && (a.r != b.r || m.r == a.r);
+ }
+ #endif
+ 
+ void main() {
+--- a/src/xwayland/menu_paint.rs
++++ b/src/xwayland/menu_paint.rs
+@@ -34,8 +34,9 @@
+ struct Transition {
+     mapped: bool,
+     previous: Option<Size<i32, Logical>>,
+     last_damage: Option<Instant>,
++    followup_after: Option<Instant>,
+     deadline: Option<Instant>,
+ }
+ 
+ impl Transition {
+@@ -45,11 +46,19 @@
+         if !self.mapped {
+             return false;
+         }
+         let last = self.last_damage.replace(now);
+-        if !geometry && last.is_some_and(|t| now.duration_since(t) < GRACE) {
+-            return false;
+-        }
++        // A different menu may start clearing while the previous resize
++        // guard is expiring. Measure from ConfigureRequest, not from the
++        // first frame (it may arrive a refresh later). Only one follow-up
++        // burst is allowed, and not for a continuous stream of frames.
++        if !geometry && let Some(last) = last {
++            let gap = now.duration_since(last);
++            if gap < GRACE && (gap < GRACE / 4 || !self.followup_after.is_some_and(|t| now > t)) {
++                return false;
++            }
++        }
++        self.followup_after = geometry.then_some(now + GRACE / 2);
+         let end = now + if last.is_none() { INITIAL_GRACE } else { GRACE };
+         let end = self.deadline.map_or(end, |t| t.max(end));
+         self.deadline.replace(end).is_none()
+     }
+@@ -121,22 +130,36 @@
+         tracing::warn!("Could not schedule menu repaint: {err}");
+     }
+ }
+ 
+-// Xwayland can split a clear into bands or omit the shaped window edges.
+-// Only arm the short visual check for damage spanning the interior. Probe
+-// each coordinate space separately, without allocating a region per commit.
+-fn repaints_interior<K>(
++// The client can paint the *next* menu into the top left of the old pixmap
++// before sending ConfigureRequest. Its damage may never reach the centre.
++// Cover either the interior or the leading block sampled by the shader.
++// Accumulate split damage without mixing buffer and surface coordinates.
++fn repaints_menu<K>(
+     size: Option<Size<i32, K>>,
+     damage: impl Iterator<Item = Rectangle<i32, K>>,
+ ) -> bool {
+     let Some(size) = size.filter(|s| s.w > 0 && s.h > 0) else {
+         return false;
+     };
+     let axis = |n: i32| [n / 5, n / 2, n - 1 - n / 5];
+     let mut covered = 0u16;
++    let mut leading = 0u8;
++    let xs = [size.w / 20, size.w / 5 * 2];
++    let ys = [size.h / 20, size.h / 4];
+     for rect in damage {
+         if rect.contains_rect(Rectangle::from_size(size)) {
++            return true;
++        }
++        for (row, y) in ys.into_iter().enumerate() {
++            for (col, x) in xs.into_iter().enumerate() {
++                if rect.contains((x, y)) {
++                    leading |= 1 << (row * 2 + col);
++                }
++            }
++        }
++        if leading == 0xf {
+             return true;
+         }
+         for (row, y) in axis(size.h).into_iter().enumerate() {
+             for (col, x) in axis(size.w).into_iter().enumerate() {
+@@ -191,15 +214,15 @@
+                     )
+                 };
+                 let mut attrs = s.cached_state.get::<SurfaceAttributes>();
+                 let damage = &attrs.current().damage;
+-                repaints_interior(
++                repaints_menu(
+                     surface_size,
+                     damage.iter().filter_map(|d| match d {
+                         Damage::Surface(r) => Some(*r),
+                         _ => None,
+                     }),
+-                ) || repaints_interior(
++                ) || repaints_menu(
+                     buffer_size,
+                     damage.iter().filter_map(|d| match d {
+                         Damage::Buffer(r) => Some(*r),
+                         _ => None,
+@@ -240,19 +263,33 @@
+     #[test]
+     fn menu_clear_may_be_split_but_a_highlight_is_not_a_clear() {
+         let size = Some(Size::<i32, ()>::from((300, 500)));
+         let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+-        let top = rect(0, 0, 300, 150);
+-        let bottom = rect(0, 150, 300, 350);
+-        assert!(repaints_interior(size, [top, bottom].into_iter()));
+-        assert!(repaints_interior(size, [rect(2, 2, 296, 496)].into_iter()));
+-        assert!(repaints_interior(size, [rect(0, 0, 300, 425)].into_iter()));
+-        assert!(!repaints_interior(size, [top].into_iter()));
+-        assert!(!repaints_interior(
++        let top = rect(0, 0, 300, 50);
++        let bottom = rect(0, 50, 300, 450);
++        assert!(repaints_menu(size, [top, bottom].into_iter()));
++        assert!(repaints_menu(size, [rect(2, 2, 296, 496)].into_iter()));
++        assert!(repaints_menu(size, [rect(0, 0, 300, 425)].into_iter()));
++        assert!(!repaints_menu(size, [top].into_iter()));
++        assert!(!repaints_menu(
+             size,
+             [top, rect(0, 390, 300, 110)].into_iter()
+         ));
+-        assert!(!repaints_interior(None, [bottom].into_iter()));
++        assert!(!repaints_menu(None, [bottom].into_iter()));
++    }
++
++    #[test]
++    fn smaller_menu_before_configure_can_miss_the_centre() {
++        let size = Some(Size::<i32, ()>::from((350, 858)));
++        let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
++        let check = |rs: &[Rectangle<i32, ()>]| repaints_menu(size, rs.iter().copied());
++        assert!(check(&[rect(0, 0, 200, 267)]));
++        assert!(check(&[rect(2, 2, 190, 120), rect(2, 122, 190, 140)]));
++        assert!(check(&[rect(0, 0, 350, 255)]));
++        assert!(!check(&[rect(0, 0, 350, 35)]));
++        assert!(!check(&[rect(0, 0, 48, 48)]));
++        assert!(!check(&[rect(84, 96, 200, 270)]));
++        assert!(!check(&[rect(0, 0, 350, 30), rect(0, 30, 35, 220)]));
+     }
+ 
+     #[test]
+     fn menu_resize_extends_one_deadline_while_continuous_damage_expires() {
+@@ -269,8 +306,26 @@
+         assert!(!s.active(resize + GRACE));
+     }
+ 
+     #[test]
++    fn rapid_switch_can_reuse_the_timer_only_once_between_configures() {
++        let mut s = Transition {
++            mapped: true,
++            ..Default::default()
++        };
++        let t = Instant::now();
++        assert!(s.start(t, true));
++        let resize = t + INITIAL_GRACE;
++        assert!(!s.start(resize, true));
++        assert!(!s.start(resize + Duration::from_millis(15), false));
++        let next = resize + Duration::from_millis(44);
++        assert!(!s.start(next, false));
++        assert!(s.active(resize + GRACE));
++        assert!(!s.start(next + GRACE * 2 / 3, false));
++        assert!(!s.active(next + GRACE));
++    }
++
++    #[test]
+     fn old_size_clear_after_idle_rearms_but_unmapped_surface_cannot() {
+         let mut s = Transition {
+             mapped: true,
+             ..Default::default()

@@ -5,7 +5,7 @@
 
 pkgname=cosmic-comp-vrr-fix
 pkgver=1.12.0
-pkgrel=3.39
+pkgrel=3.43
 epoch=1
 pkgdesc='Compositor for the COSMIC desktop environment'
 arch=(x86_64)
@@ -110,6 +110,16 @@ source+=('xwayland-managed-popup-1.12.patch')
 b2sums+=('a08f07194279d0918ba24c9e60561477f8b6904d812c177eb1856ebef8025cfd1e0d537e6de565a567eeea7172480bca4bf775ad593dd0a713cf8d93a8051d7d')
 source+=('xwayland-skip-taskbar-transients-1.12.patch')
 b2sums+=('b00cbc4fe3f8ce85af3d905bbbbc6b75fa5a87ebf19997c76532b79578401748fa43d6f6b7839d33afabb2236c44ccdb6398e3bfef0d824f6966b8ba47e17238')
+source+=('xwayland-menu-dismissal-1.12.patch')
+b2sums+=('cf2eca7bf533cb42a7432d0afeb8447d272cb136310c95d166a66c36f5f464f058aa6a70b5f393912b33b99d6352a643f833b9f7088bb6efa87809febab383fd')
+source+=('xwayland-menu-layers-1.12.patch')
+b2sums+=('ccec5558e0e2e3e3f97be2e3acc5871010ccdbeb3baacf1c7d71f0010aabad8914c8d7b1764668386e21bd416628490d907bf8e82b5282c23a6d96ddc809c983')
+source+=('xwayland-menu-first-paint-1.12.patch')
+b2sums+=('656ad52e42a8c4455b29b241e7dad13d785531a11d7000a7954e46850e97d0be9e731b2247b2a613c606d000452ddf95e9cc5f0ac873e0c5ba0bdcc1f473c483')
+source+=('xwayland-menu-split-paint-1.12.patch')
+b2sums+=('baec16bd42fc144c032fb6d4cf97e3196840d34f936a8683fc959e5a6557d91df03d70462acaceb58f2bec3c68852e148b17abb8530dafff2c02676f7b73986b')
+source+=('xwayland-menu-overlap-paint-1.12.patch')
+b2sums+=('7467df2ef1ae23689e11749c2debac5e2314d0d2af367e1030d95f9a9d8c1b0b11c0757482e0fa87b84417fcb2d20e14e1d5ae1fb7690b5970c9903c046e774f')
 source+=('smithay-popup-lifecycle-only.patch')
 b2sums+=('966f64a19a55857c501ba3b90e962970abe055a9650f3d8c3b4b30248b6aca5b12be9c18e18c9817f4f647b7388024dac8c812adea1c92641f7ff4a623b8eb6c')
 source+=('smithay-transfer-buffer-lifetime.patch')
@@ -140,6 +150,8 @@ source+=('smithay-occluded-content-damage.patch')
 b2sums+=('71d15f379a42b3b7d7b56183ac9126b394762865f74b211447fd6f82bebaadde5638fdd8a167baec497477343f329fce00afb2dc6ad6e2483a5bc86edfe86892')
 source+=('smithay-xwm-workarea-1.12.patch')
 b2sums+=('56c2807155423182d31ded58dacc4ba35dd5a0769e945179b2899767a275b90dd34f8ddd4ea36f86ef5aaa2ef947bd9d151d589625b7720451f587b2491b9764')
+source+=('smithay-xwm-tray-menu-1.12.patch')
+b2sums+=('7313287fe0a4fbc111e05967d208fd7f5801be445d5c7d8e02a715fb7850bffc1d341a7297fa80e1c839c6ea112982fa0558cf822a830c7fe163fe7111ff29b3')
 source+=('prepare-popup-smithay.py')
 b2sums+=('e8b21326fac8ca6fb106961464919621d27c42748a84eb75454de81dbf99eea5a6a46e67b8502c22e1ddb0156eedd3aed179b5f8a23dc1de5d6a585051f3f48f')
 # END AUR XWayland baseline
@@ -187,10 +199,16 @@ prepare() {
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-workarea-1.12.patch"
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-managed-popup-1.12.patch"
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-skip-taskbar-transients-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-dismissal-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-layers-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-first-paint-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-split-paint-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-overlap-paint-1.12.patch"
 
   cargo fetch --locked
   python3 "${srcdir}/prepare-popup-smithay.py" "$PWD" "${srcdir}/smithay-popup-lifecycle-only.patch" "${srcdir}/smithay-transfer-buffer-lifetime.patch" "${srcdir}/smithay-native-draw-damage.patch" "${srcdir}/smithay-backdrop-dependency-order.patch" "${srcdir}/smithay-retained-surface-textures.patch" "${srcdir}/smithay-blit-read-buffer.patch" "${srcdir}/smithay-backdrop-occlusion.patch" "${srcdir}/smithay-shadow-copy-damage.patch" "${srcdir}/smithay-shadow-read-lifetime.patch" "${srcdir}/smithay-shadow-fence-fanout.patch" "${srcdir}/smithay-memory-copy-layout.patch" "${srcdir}/smithay-frame-copy-damage-union.patch" "${srcdir}/smithay-transfer-diagnostics.patch" "${srcdir}/smithay-occluded-content-damage.patch"
   patch --batch --fuzz=0 -Np1 -d "${srcdir}/smithay-local" -i "${srcdir}/smithay-xwm-workarea-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -d "${srcdir}/smithay-local" -i "${srcdir}/smithay-xwm-tray-menu-1.12.patch"
   sed 's/lto = "fat"/lto = "thin"/' -i Cargo.toml
 }
 

@@ -26,6 +26,9 @@ https://github.com/user-attachments/assets/4191e6b4-5760-49d6-9660-7855c117852f
 - 修正 Qt 程式切換下拉選單時，選單一打開就關閉的問題。
 - 修正 GTK 程式的下拉選單或右鍵選單偶爾打不開的問題。
 - 修正 Wine 下拉選單和子選單偏離點擊位置的問題。
+- 修正開啟或切換 Wine 下拉選單時，選單短暫閃黑或閃白的問題。
+- 移除下拉選單和子選單周圍多餘的外框。
+- 避免收起下拉選單時意外切回原本的工作區。
 - 避免透明輔助視窗在 Dock 裡多出只有一個點的縮圖。
 - 用 `Super + Alt + 右鍵` 開啟無標題列視窗的選單，方便置頂。
 
@@ -41,4 +44,4 @@ cosmic-touchpad-curve --curve balanced-low --gain 0.8 --apply
 - `--gain`：數值越大，整體速度越快。覺得太快可從 `0.8` 降到 `0.75`。
 - 省略 `--apply` 只會預覽設定，不會寫入。
 
-[下載 x86_64 套件](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.39) · [安裝與回退](INSTALL.md) · [選用設定](integration/README.md)
+[下載 x86_64 套件](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.43) · [安裝與回退](INSTALL.md) · [選用設定](integration/README.md)
