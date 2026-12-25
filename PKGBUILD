@@ -5,7 +5,7 @@
 
 pkgname=cosmic-comp-vrr-fix
 pkgver=1.12.0
-pkgrel=3.43
+pkgrel=3.44
 epoch=1
 pkgdesc='Compositor for the COSMIC desktop environment'
 arch=(x86_64)
@@ -120,6 +120,8 @@ source+=('xwayland-menu-split-paint-1.12.patch')
 b2sums+=('baec16bd42fc144c032fb6d4cf97e3196840d34f936a8683fc959e5a6557d91df03d70462acaceb58f2bec3c68852e148b17abb8530dafff2c02676f7b73986b')
 source+=('xwayland-menu-overlap-paint-1.12.patch')
 b2sums+=('7467df2ef1ae23689e11749c2debac5e2314d0d2af367e1030d95f9a9d8c1b0b11c0757482e0fa87b84417fcb2d20e14e1d5ae1fb7690b5970c9903c046e774f')
+source+=('lid-active-external-1.12.patch')
+b2sums+=('9fad5bb9fb5ca4755b6a59ddb0b3b28da2fb7ec788528810d3f115ecd42625fd544c99cae3128b4686811b873f6c8d4cdd39756f2f3802aad887be008256c9bb')
 source+=('smithay-popup-lifecycle-only.patch')
 b2sums+=('966f64a19a55857c501ba3b90e962970abe055a9650f3d8c3b4b30248b6aca5b12be9c18e18c9817f4f647b7388024dac8c812adea1c92641f7ff4a623b8eb6c')
 source+=('smithay-transfer-buffer-lifetime.patch')
@@ -204,6 +206,7 @@ prepare() {
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-first-paint-1.12.patch"
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-split-paint-1.12.patch"
   patch --batch --fuzz=0 -Np1 -i "${srcdir}/xwayland-menu-overlap-paint-1.12.patch"
+  patch --batch --fuzz=0 -Np1 -i "${srcdir}/lid-active-external-1.12.patch"
 
   cargo fetch --locked
   python3 "${srcdir}/prepare-popup-smithay.py" "$PWD" "${srcdir}/smithay-popup-lifecycle-only.patch" "${srcdir}/smithay-transfer-buffer-lifetime.patch" "${srcdir}/smithay-native-draw-damage.patch" "${srcdir}/smithay-backdrop-dependency-order.patch" "${srcdir}/smithay-retained-surface-textures.patch" "${srcdir}/smithay-blit-read-buffer.patch" "${srcdir}/smithay-backdrop-occlusion.patch" "${srcdir}/smithay-shadow-copy-damage.patch" "${srcdir}/smithay-shadow-read-lifetime.patch" "${srcdir}/smithay-shadow-fence-fanout.patch" "${srcdir}/smithay-memory-copy-layout.patch" "${srcdir}/smithay-frame-copy-damage-union.patch" "${srcdir}/smithay-transfer-diagnostics.patch" "${srcdir}/smithay-occluded-content-damage.patch"

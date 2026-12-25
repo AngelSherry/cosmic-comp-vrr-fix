@@ -6,6 +6,7 @@
 
 - 依照螢幕支援的範圍調整可變更新率（VRR），減少低幀率時的閃爍。
 - 減少雙顯卡環境下，視窗陰影和背景模糊留下的殘影。
+- 修正外接螢幕已停用時，筆電合蓋後無法自動睡眠的問題。
 - 避免 Sunshine 擷取到還沒畫完的影格。
 - 使用 Moonlight 觸控時，在串流畫面上顯示手指落點。
 
@@ -44,4 +45,4 @@ cosmic-touchpad-curve --curve balanced-low --gain 0.8 --apply
 - `--gain`：數值越大，整體速度越快。覺得太快可從 `0.8` 降到 `0.75`。
 - 省略 `--apply` 只會預覽設定，不會寫入。
 
-[下載 x86_64 套件](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.43) · [安裝與回退](INSTALL.md) · [選用設定](integration/README.md)
+[下載 x86_64 套件](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.44) · [安裝與回退](INSTALL.md) · [選用設定](integration/README.md)

@@ -1,14 +1,14 @@
 # Arch Linux 安裝與回退
 
-[上游固定版本](https://github.com/pop-os/cosmic-comp/tree/0681eaf68324d2afd8cac175d1e10a22b7d34cdf) · `cosmic-comp-vrr-fix 1:1.12.0-3.43` · 54 份補丁
+[上游固定版本](https://github.com/pop-os/cosmic-comp/tree/0681eaf68324d2afd8cac175d1e10a22b7d34cdf) · `cosmic-comp-vrr-fix 1:1.12.0-3.44` · 55 份補丁
 
 ## 已編譯的 x86_64 套件
 
-從[同版 Release](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.43) 下載套件與 `SHA256SUMS`，在兩個檔案所在的目錄執行：
+從[同版 Release](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.44) 下載套件與 `SHA256SUMS`，在兩個檔案所在的目錄執行：
 
 ```sh
 sha256sum -c SHA256SUMS &&
-sudo pacman -U ./cosmic-comp-vrr-fix-1.12.0-3.43-x86_64.pkg.tar.zst
+sudo pacman -U ./cosmic-comp-vrr-fix-1.12.0-3.44-x86_64.pkg.tar.zst
 ```
 
 此套件取代 `cosmic-comp`，請確認 pacman 提示的相依套件和衝突。安裝後請先儲存工作，再登出並重新登入。
