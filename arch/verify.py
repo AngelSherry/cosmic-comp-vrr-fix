@@ -111,9 +111,9 @@ def audit(pkg, recipe, root):
     installed = [line[12:] for line in build if line.startswith('installed = ')]
     require(expected and len(installed) == len(expected) and set(installed) == expected,
             'Installed package inventory differs from clean root')
-    if fields['pkgname'] == 'cosmic-comp-vrr-fix':
+    if fields['pkgname'] in ('cosmic-comp-plus', 'cosmic-comp-vrr-fix'):
         required = {'usr/bin/cosmic-comp', 'usr/bin/cosmic-touchpad-curve',
-                    'usr/lib/cosmic-comp-vrr-fix/steam-overlay-idle-guard.py',
+                    f'usr/lib/{fields["pkgname"]}/steam-overlay-idle-guard.py',
                     'usr/lib/systemd/user/steam-overlay-idle-guard.service'}
     else:
         required = {'.INSTALL', 'usr/bin/sunshine', 'usr/share/sunshine/web/index.html'}

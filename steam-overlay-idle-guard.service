@@ -6,7 +6,7 @@ ConditionPathIsDirectory=%h/.steam/root
 
 [Service]
 ExecCondition=/usr/bin/python3 -I -B -c "from gi.repository import Gio, GLib"
-ExecStart=/usr/bin/python3 -I -B /usr/lib/cosmic-comp-vrr-fix/steam-overlay-idle-guard.py watch
+ExecStart=/usr/bin/python3 -I -B /usr/lib/cosmic-comp-plus/steam-overlay-idle-guard.py watch
 Restart=on-failure
 RestartSec=15
 NoNewPrivileges=yes

@@ -1,18 +1,28 @@
-# Arch Linux 安裝與回退
+# 在 Arch Linux 安裝 COSMIC Comp Plus
 
-[上游固定版本](https://github.com/pop-os/cosmic-comp/tree/0681eaf68324d2afd8cac175d1e10a22b7d34cdf) · `cosmic-comp-vrr-fix 1:1.12.0-3.44` · 55 份補丁
+繁體中文 · [English](INSTALL.en.md)
 
-## 已編譯的 x86_64 套件
+[上游固定版本](https://github.com/pop-os/cosmic-comp/tree/0681eaf68324d2afd8cac175d1e10a22b7d34cdf) · `cosmic-comp-plus 1:1.12.0-3.45` · 55 份補丁
 
-從[同版 Release](https://github.com/AngelSherry/cosmic-comp-vrr-fix/releases/tag/v1.12.0-3.44) 下載套件與 `SHA256SUMS`，在兩個檔案所在的目錄執行：
+## 安裝或從舊版升級
+
+`cosmic-comp-plus`、`cosmic-comp` 和 `cosmic-comp-vrr-fix` 都是完整的合成器，只能安裝其中一個。請先保留目前的套件檔供回退，無須事先移除舊包。
+
+從[同版 Release](https://github.com/AngelSherry/cosmic-comp-plus/releases/tag/v1.12.0-3.45) 下載套件與 `SHA256SUMS`。這一版需要 `libdisplay-info.so.3`。若 `pacman -T` 列出缺少的相依項目，請改用[原始碼建置](#從原始碼建置)。
+
+在兩個檔案所在的目錄執行：
 
 ```sh
 sha256sum -c SHA256SUMS &&
-sudo pacman -U ./cosmic-comp-vrr-fix-1.12.0-3.44-x86_64.pkg.tar.zst
+pacman -T 'libdisplay-info.so=3-64' &&
+sudo pacman -U ./cosmic-comp-plus-1.12.0-3.45-x86_64.pkg.tar.zst
 ```
 
-此套件取代 `cosmic-comp`，請確認 pacman 提示的相依套件和衝突。安裝後請先儲存工作，再登出並重新登入。
-安裝前請保留現用套件，回退時用 `sudo pacman -U` 重新安裝該檔案。若系統已更新到不相容的函式庫版本，請改用原始碼重建，不要略過依賴檢查。
+若 pacman 提示衝突，確認要移除的是原本的合成器，再同意於同一筆交易中換包。安裝後請儲存工作，登出並重新登入。
+
+## 回退
+
+用 `sudo pacman -U` 安裝先前保留的套件檔，確認換包後重新登入。若系統的函式庫版本與預編譯套件不符，請改從原始碼重建，不要略過相依性檢查。
 
 ## 觸控板
 
@@ -32,7 +42,7 @@ systemctl --user enable --now steam-overlay-idle-guard.service
 
 遊戲結束至少 90 秒後，服務會核對 Steam 已停止追蹤該遊戲、沒有其他遊戲在跑，而且對應的 `gameoverlayui` 已進入關閉流程。只清理符合條件的殘留程序，不關閉 Steam、不直接要求睡眠。未包含需管理員權限的診斷服務。
 
-- 唯讀檢查：`python -IB /usr/lib/cosmic-comp-vrr-fix/steam-overlay-idle-guard.py check`，沒有待清理的程序時不輸出。
+- 唯讀檢查：`python -IB /usr/lib/cosmic-comp-plus/steam-overlay-idle-guard.py check`，沒有待清理的程序時不輸出。
 - 停用或回退前：`systemctl --user disable --now steam-overlay-idle-guard.service`。
 - 若先前手動裝過同名使用者服務，`~/.config/systemd/user/` 下的版本會優先。用 `systemctl --user cat steam-overlay-idle-guard.service` 確認實際載入的路徑，不必重複啟用。
 

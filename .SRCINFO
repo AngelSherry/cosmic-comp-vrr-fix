@@ -1,9 +1,9 @@
-pkgbase = cosmic-comp-vrr-fix
-	pkgdesc = Compositor for the COSMIC desktop environment
+pkgbase = cosmic-comp-plus
+	pkgdesc = COSMIC compositor with patches for displays, input and window management
 	pkgver = 1.12.0
-	pkgrel = 3.44
+	pkgrel = 3.45
 	epoch = 1
-	url = https://github.com/pop-os/cosmic-comp
+	url = https://github.com/AngelSherry/cosmic-comp-plus
 	arch = x86_64
 	groups = cosmic
 	license = GPL-3.0-only
@@ -28,7 +28,12 @@ pkgbase = cosmic-comp-vrr-fix
 	depends = wayland
 	optdepends = python-gobject: optional Steam overlay idle guard
 	provides = cosmic-comp
+	provides = cosmic-comp-vrr-fix
 	conflicts = cosmic-comp
+	conflicts = cosmic-comp-vrr-fix
+	replaces = cosmic-comp-vrr-fix=1:1.12.0-3.39
+	replaces = cosmic-comp-vrr-fix=1:1.12.0-3.43
+	replaces = cosmic-comp-vrr-fix=1:1.12.0-3.44
 	source = cosmic-comp::git+https://github.com/pop-os/cosmic-comp.git#commit=0681eaf68324d2afd8cac175d1e10a22b7d34cdf
 	source = normalize-active-output-origin.patch
 	source = xwayland-pointer-warp-scale-1.8.patch
@@ -148,6 +153,6 @@ pkgbase = cosmic-comp-vrr-fix
 	b2sums = e8b21326fac8ca6fb106961464919621d27c42748a84eb75454de81dbf99eea5a6a46e67b8502c22e1ddb0156eedd3aed179b5f8a23dc1de5d6a585051f3f48f
 	b2sums = 7f48c9a517dc23790556726814f397b1565d681578d97fee6b768446adb26c8f2f0b0398e89e8096291f81f38877749921696e67a437cf7e9cf0a528f2c205c7
 	b2sums = 0fbb6b752fead06fa3db80383ec487a0988b0230b55885eec51ee774cde0291ae5edf1cfb0d7d87eb48ead85512a96a84c624027ef3ef9f337abf878db6c28b7
-	b2sums = 77d96f27d6517359532a62c440eb17d78719c45d73d18aeb0fa9eccd2ed84e394cdc72d75c517ac77fc6e0c2ccf6073ec0e4d504d330598e70a03ba263170049
+	b2sums = c09c56a73e1a7d1f8a2cf5d23b54cc04dcfc72c7116dc88b9f3cc3a64f099fed5f972bd140b5055af9ce3a6ad322bb27c3709e18f92aa0ea4c2a6214ca5daa16
 
-pkgname = cosmic-comp-vrr-fix
+pkgname = cosmic-comp-plus

@@ -3,13 +3,13 @@
 # Contributor: soloturn <soloturn@gmail.com>
 # Contributor: Mark Wagie <mark.wagie@proton.me>
 
-pkgname=cosmic-comp-vrr-fix
+pkgname=cosmic-comp-plus
 pkgver=1.12.0
-pkgrel=3.44
+pkgrel=3.45
 epoch=1
-pkgdesc='Compositor for the COSMIC desktop environment'
+pkgdesc='COSMIC compositor with patches for displays, input and window management'
 arch=(x86_64)
-url='https://github.com/pop-os/cosmic-comp'
+url='https://github.com/AngelSherry/cosmic-comp-plus'
 license=(GPL-3.0-only)
 groups=(cosmic)
 depends=(
@@ -28,8 +28,14 @@ depends=(
   systemd-libs
   wayland
 )
-provides=(cosmic-comp)
-conflicts=(cosmic-comp)
+provides=(cosmic-comp cosmic-comp-vrr-fix)
+conflicts=(cosmic-comp cosmic-comp-vrr-fix)
+# Only supersede releases published by this project, not the unrelated AUR builds.
+replaces=(
+  'cosmic-comp-vrr-fix=1:1.12.0-3.39'
+  'cosmic-comp-vrr-fix=1:1.12.0-3.43'
+  'cosmic-comp-vrr-fix=1:1.12.0-3.44'
+)
 optdepends=('python-gobject: optional Steam overlay idle guard')
 makedepends=(
   patch
@@ -163,7 +169,7 @@ source+=('cosmic-touchpad-curve.py' 'steam-overlay-idle-guard.py' 'steam-overlay
 b2sums+=(
   '7f48c9a517dc23790556726814f397b1565d681578d97fee6b768446adb26c8f2f0b0398e89e8096291f81f38877749921696e67a437cf7e9cf0a528f2c205c7'
   '0fbb6b752fead06fa3db80383ec487a0988b0230b55885eec51ee774cde0291ae5edf1cfb0d7d87eb48ead85512a96a84c624027ef3ef9f337abf878db6c28b7'
-  '77d96f27d6517359532a62c440eb17d78719c45d73d18aeb0fa9eccd2ed84e394cdc72d75c517ac77fc6e0c2ccf6073ec0e4d504d330598e70a03ba263170049'
+  'c09c56a73e1a7d1f8a2cf5d23b54cc04dcfc72c7116dc88b9f3cc3a64f099fed5f972bd140b5055af9ce3a6ad322bb27c3709e18f92aa0ea4c2a6214ca5daa16'
 )
 
 prepare() {
